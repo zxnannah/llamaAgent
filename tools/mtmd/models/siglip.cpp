@@ -1,6 +1,9 @@
 #include "models.h"
 
 ggml_cgraph * mtmd_graph_siglip::build() {
+    if (proj_type == PROJECTOR_TYPE_PI05) {
+        GGML_ASSERT(img.nx() == hparams.image_size && img.ny() == hparams.image_size);
+    }
     ggml_tensor * inp = build_inp();
 
     ggml_tensor * learned_pos_embd = model.position_embeddings;
@@ -15,7 +18,12 @@ ggml_cgraph * mtmd_graph_siglip::build() {
                             learned_pos_embd,
                             nullptr);
 
-    if (proj_type == PROJECTOR_TYPE_GEMMA3) {
+    if (proj_type == PROJECTOR_TYPE_PI05) {
+        // OpenPI SigLIP applies its Dense head to every patch token.
+        cur = build_mm(model.mm_fc_w, cur);
+        cur = ggml_add(ctx0, cur, model.mm_0_b);
+
+    } else if (proj_type == PROJECTOR_TYPE_GEMMA3) {
         const int batch_size = 1;
         GGML_ASSERT(n_patches_x == n_patches_y);
         const int patches_per_image = n_patches_x;
