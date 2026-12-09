@@ -6,6 +6,8 @@ ggml_cgraph * mtmd_graph_siglip::build() {
     ggml_tensor * learned_pos_embd = model.position_embeddings;
     if (proj_type == PROJECTOR_TYPE_LFM2 || proj_type == PROJECTOR_TYPE_D1OMNI_V || proj_type == PROJECTOR_TYPE_PHI4) {
         learned_pos_embd = resize_position_embeddings();
+    } else if (proj_type == PROJECTOR_TYPE_PI05 && learned_pos_embd->type != GGML_TYPE_F32) {
+        learned_pos_embd = ggml_cast(ctx0, learned_pos_embd, GGML_TYPE_F32);
     }
 
     ggml_tensor * cur = build_vit(
@@ -15,7 +17,11 @@ ggml_cgraph * mtmd_graph_siglip::build() {
                             learned_pos_embd,
                             nullptr);
 
-    if (proj_type == PROJECTOR_TYPE_GEMMA3) {
+    if (proj_type == PROJECTOR_TYPE_PI05) {
+        // OpenPI projects each encoder token directly into the Gemma prefix.
+        cur = ggml_add(ctx0, build_mm(model.mm_0_w, cur), model.mm_0_b);
+
+    } else if (proj_type == PROJECTOR_TYPE_GEMMA3) {
         const int batch_size = 1;
         GGML_ASSERT(n_patches_x == n_patches_y);
         const int patches_per_image = n_patches_x;

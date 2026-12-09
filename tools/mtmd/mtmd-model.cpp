@@ -174,7 +174,8 @@ struct mtmd_model_loader {
             get_u32(mtmd_format(KEY_N_EMBD_HEAD,    prefix), hparams.n_embd_head, false);
             get_u32(mtmd_format(KEY_N_FF,           prefix), hparams.n_ff);
             get_u32(mtmd_format(KEY_N_BLOCK,        prefix), hparams.n_layer);
-            get_u32(mtmd_format(KEY_PROJ_DIM,       prefix), hparams.projection_dim);
+            get_u32(mtmd_format(KEY_PROJ_DIM,       prefix), hparams.projection_dim,
+                    model.proj_type != PROJECTOR_TYPE_PI05);
             get_f32(mtmd_format(KEY_LAYER_NORM_EPS, prefix), hparams.eps);
 
             // n_head_kv is optional (for GQA), default to n_head
@@ -615,6 +616,17 @@ struct mtmd_model_loader {
                         hparams.image_min_pixels = std::min(hparams.image_min_pixels, hparams.image_max_pixels);
                         const int warmup_side = (int) std::sqrt((double) std::min(256, hparams.dsv4_max_n_token));
                         hparams.set_warmup_n_tokens(warmup_side * warmup_side);
+                    } break;
+                case PROJECTOR_TYPE_PI05:
+                    {
+                        if (hparams.image_size != 224 || hparams.patch_size != 14 ||
+                            hparams.n_embd != 1152 || hparams.n_layer != 27 ||
+                            hparams.n_head != 16 || hparams.n_head_kv != 16 || hparams.n_ff != 4304) {
+                            throw std::runtime_error("PI05: expected a SigLIP So400m/14 vision tower at 224x224");
+                        }
+                        hparams.ffn_op = FFN_GELU;
+                        log_ffn_op = "gelu";
+                        hparams.image_resize_algo = RESIZE_ALGO_BILINEAR;
                     } break;
                 case PROJECTOR_TYPE_GEMMA3:
                     {
@@ -2288,6 +2300,31 @@ struct mtmd_model_loader {
                     model.mm_post_norm_b = get_tensor(mtmd_format(TN_MM_POST_NORM, "bias"), false);
                     model.mm_patch_merger_w = get_tensor(mtmd_format(TN_MM_PATCH_MERGER, "weight"));
                     model.mm_patch_merger_b = get_tensor(mtmd_format(TN_MM_PATCH_MERGER, "bias"));
+                } break;
+            case PROJECTOR_TYPE_PI05:
+                {
+                    model.mm_0_w = get_tensor(mtmd_format(TN_LLAVA_PROJ, 0, "weight"));
+                    model.mm_0_b = get_tensor(mtmd_format(TN_LLAVA_PROJ, 0, "bias"));
+                    const auto width = model.mm_0_w->ne[1];
+                    if (!ggml_is_matrix(model.mm_0_w) || model.mm_0_w->ne[0] != hparams.n_embd ||
+                        !ggml_is_vector(model.mm_0_b) || model.mm_0_b->ne[0] != width ||
+                        (hparams.projection_dim != 0 && hparams.projection_dim != width)) {
+                        throw std::runtime_error("PI05: invalid vision head dimensions");
+                    }
+                    hparams.projection_dim = width;
+
+                    const auto is_vision_vector = [&](const ggml_tensor * tensor) {
+                        return tensor && ggml_is_vector(tensor) && tensor->ne[0] == hparams.n_embd;
+                    };
+                    const auto * stem = model.patch_embeddings_0;
+                    const auto * pos = model.position_embeddings;
+                    if (stem->ne[0] != hparams.patch_size || stem->ne[1] != hparams.patch_size ||
+                        stem->ne[2] != 3 || stem->ne[3] != hparams.n_embd || !is_vision_vector(model.patch_bias) ||
+                        !pos || !ggml_is_matrix(pos) || pos->ne[0] != hparams.n_embd || pos->ne[1] != 256 ||
+                        !is_vision_vector(model.post_ln_w) || !is_vision_vector(model.post_ln_b) ||
+                        model.class_embedding || model.pre_ln_w || model.pre_ln_b) {
+                        throw std::runtime_error("PI05: invalid SigLIP stem, position embeddings, or encoder normalization");
+                    }
                 } break;
             case PROJECTOR_TYPE_GEMMA3:
                 {
@@ -4791,6 +4828,7 @@ int mtmd_model::n_output_tokens(const mtmd_image_f32 * img) const {
     projector_type proj = proj_type;
 
     switch (proj) {
+        case PROJECTOR_TYPE_PI05:
         case PROJECTOR_TYPE_MLP:
         case PROJECTOR_TYPE_MLP_NORM:
         case PROJECTOR_TYPE_JANUS_PRO:
@@ -5240,6 +5278,8 @@ int mtmd_model::n_mmproj_embd() const {
             return mm_1_w->ne[1];
         case PROJECTOR_TYPE_STEP3VL:
             return mm_model_proj->ne[1];
+        case PROJECTOR_TYPE_PI05:
+            return hparams.projection_dim;
         case PROJECTOR_TYPE_GEMMA3:
         case PROJECTOR_TYPE_GEMMA3NV:
             return mm_input_proj_w->ne[0];

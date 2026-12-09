@@ -341,9 +341,24 @@ ggml_tensor * mtmd_graph::build_vit(
 // returns tensor with shape [n_embd, n_patches]
 ggml_tensor * mtmd_graph::build_inp() {
     ggml_tensor * inp_raw = build_inp_raw();
-    ggml_tensor * inp = ggml_conv_2d(ctx0, model.patch_embeddings_0, inp_raw, patch_size, patch_size, 0, 0, 1, 1);
-    inp = ggml_reshape_3d(ctx0, inp, n_patches, n_embd, n_batch);
-    inp = ggml_cont(ctx0, ggml_transpose(ctx0, inp));
+    ggml_tensor * inp;
+    if (proj_type == PROJECTOR_TYPE_PI05) {
+        // OpenPI extracts patches in F32, including the image samples used in the dot products.
+        ggml_tensor * kernel = model.patch_embeddings_0;
+        if (kernel->type != GGML_TYPE_F32) {
+            kernel = ggml_cast(ctx0, kernel, GGML_TYPE_F32);
+        }
+        ggml_tensor * patches = ggml_im2col(ctx0, kernel, inp_raw, patch_size, patch_size,
+                                           0, 0, 1, 1, true, GGML_TYPE_F32);
+        const int64_t patch_width = patches->ne[0];
+        inp = ggml_mul_mat(ctx0, ggml_reshape_2d(ctx0, kernel, patch_width, n_embd),
+                          ggml_reshape_2d(ctx0, patches, patch_width, n_patches * n_batch));
+        inp = ggml_reshape_3d(ctx0, inp, n_embd, n_patches, n_batch);
+    } else {
+        inp = ggml_conv_2d(ctx0, model.patch_embeddings_0, inp_raw, patch_size, patch_size, 0, 0, 1, 1);
+        inp = ggml_reshape_3d(ctx0, inp, n_patches, n_embd, n_batch);
+        inp = ggml_cont(ctx0, ggml_transpose(ctx0, inp));
+    }
     if (model.patch_bias) {
         inp = ggml_add(ctx0, inp, model.patch_bias);
         cb(inp, "patch_bias", -1);
@@ -752,6 +767,7 @@ std::unique_ptr<mtmd_graph> mtmd_get_graph_builder(mtmd_subcontext * ctx, const 
     std::unique_ptr<mtmd_graph> builder;
 
     switch (ctx->model.proj_type) {
+        case PROJECTOR_TYPE_PI05:
         case PROJECTOR_TYPE_GEMMA3:
         case PROJECTOR_TYPE_IDEFICS3:
         case PROJECTOR_TYPE_COHERE2V:
