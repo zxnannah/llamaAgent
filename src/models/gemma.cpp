@@ -128,3 +128,111 @@ llama_model_gemma::graph::graph(const llm_graph_params & params) : llm_graph_con
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 }
+
+llama_model_gemma::pi05_prefix_result llama_model_gemma::build_pi05_prefix(
+        ggml_context * ctx, ggml_tensor * images, ggml_tensor * prompt,
+        ggml_tensor * valid, ggml_tensor * positions, ggml_type embed_type) const {
+    const int64_t width = hparams.n_embd;
+    const int64_t head_dim = hparams.n_embd_head_k();
+    const int64_t heads = hparams.n_head();
+    const int64_t kv_heads = hparams.n_head_kv();
+    const int64_t tokens = (images ? images->ne[1] : 0) + (prompt ? prompt->ne[0] : 0);
+
+    GGML_ASSERT(tokens > 0 && head_dim == hparams.n_embd_head_v());
+    GGML_ASSERT(!images || (ggml_is_matrix(images) && images->ne[0] == width &&
+                            (images->type == GGML_TYPE_F32 || images->type == GGML_TYPE_BF16)));
+    GGML_ASSERT(!prompt || (ggml_is_vector(prompt) && prompt->type == GGML_TYPE_I32));
+    GGML_ASSERT(ggml_is_vector(valid) && valid->type == GGML_TYPE_F32 && valid->ne[0] == tokens);
+    GGML_ASSERT(ggml_is_vector(positions) && positions->type == GGML_TYPE_I32 && positions->ne[0] == tokens);
+    GGML_ASSERT(embed_type == GGML_TYPE_F32 || embed_type == GGML_TYPE_BF16);
+
+    const auto round_activation = [&](ggml_tensor * x) {
+        return embed_type == GGML_TYPE_F32 ? x : ggml_cast(ctx, ggml_cast(ctx, x, embed_type), GGML_TYPE_F32);
+    };
+    const auto norm = [&](ggml_tensor * x, ggml_tensor * weight) {
+        // Gemma GGUF stores the effective multiplier (1 + Flax scale).
+        ggml_tensor * multiplier = weight->type == GGML_TYPE_F32 ? weight : ggml_cast(ctx, weight, GGML_TYPE_F32);
+        return round_activation(ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-6f), multiplier));
+    };
+    const auto project = [&](ggml_tensor * weight, ggml_tensor * x) {
+        return round_activation(ggml_mul_mat(ctx, weight, x));
+    };
+    const auto rope = [&](ggml_tensor * x) {
+        return round_activation(ggml_rope_ext(ctx, x, positions, nullptr, head_dim,
+                    GGML_ROPE_TYPE_NEOX, 0, 10000.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f));
+    };
+
+    ggml_tensor * hidden = images;
+    if (images && images->type != GGML_TYPE_F32) {
+        hidden = ggml_cast(ctx, images, GGML_TYPE_F32);
+    }
+    if (prompt) {
+        ggml_tensor * text = ggml_get_rows(ctx, tok_embd, prompt);
+        float scale = sqrtf(float(width));
+        if (tok_embd->type == GGML_TYPE_BF16) {
+            scale = ggml_bf16_to_fp32(ggml_fp32_to_bf16(scale));
+        } else if (tok_embd->type == GGML_TYPE_F16) {
+            scale = ggml_fp16_to_fp32(ggml_fp32_to_fp16(scale));
+        }
+        text = ggml_scale(ctx, text, scale);
+        if (tok_embd->type == GGML_TYPE_BF16 || tok_embd->type == GGML_TYPE_F16) {
+            text = ggml_cast(ctx, ggml_cast(ctx, text, tok_embd->type), GGML_TYPE_F32);
+        }
+        hidden = hidden ? ggml_concat(ctx, hidden, text, 1) : text;
+    }
+    hidden = round_activation(hidden);
+
+    // Both the query and key must be valid. A finite mask preserves the
+    // uniform softmax row of an invalid query, including an all-padding prefix.
+    constexpr float masked_logit = -2.3819763e38f;
+    ggml_tensor * valid_column = ggml_reshape_2d(ctx, ggml_cont(ctx, valid), 1, tokens);
+    ggml_tensor * valid_pairs = ggml_mul_mat(ctx, valid_column, valid_column);
+    ggml_tensor * mask = ggml_scale_bias(ctx, valid_pairs, -masked_logit, masked_logit);
+
+    pi05_prefix_result result;
+    result.kv.reserve(hparams.n_layer());
+    for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
+        const auto & layer = layers[il];
+        ggml_tensor * cur = norm(hidden, layer.attn_norm);
+        ggml_tensor * q;
+        ggml_tensor * k;
+        ggml_tensor * v;
+        if (layer.wqkv) {
+            ggml_tensor * qkv = project(layer.wqkv, cur);
+            const size_t q_bytes = ggml_row_size(qkv->type, head_dim * heads);
+            const size_t k_bytes = ggml_row_size(qkv->type, head_dim * kv_heads);
+            const size_t head_bytes = ggml_row_size(qkv->type, head_dim);
+            q = ggml_view_3d(ctx, qkv, head_dim, heads, tokens, head_bytes, qkv->nb[1], 0);
+            k = ggml_view_3d(ctx, qkv, head_dim, kv_heads, tokens, head_bytes, qkv->nb[1], q_bytes);
+            v = ggml_view_3d(ctx, qkv, head_dim, kv_heads, tokens, head_bytes, qkv->nb[1], q_bytes + k_bytes);
+        } else {
+            q = ggml_reshape_3d(ctx, project(layer.wq, cur), head_dim, heads, tokens);
+            k = ggml_reshape_3d(ctx, project(layer.wk, cur), head_dim, kv_heads, tokens);
+            v = ggml_reshape_3d(ctx, project(layer.wv, cur), head_dim, kv_heads, tokens);
+        }
+        q = round_activation(ggml_scale(ctx, rope(q), 1.0f / sqrtf(float(head_dim))));
+        k = rope(k);
+        v = ggml_cont(ctx, v);
+        result.kv.push_back({k, v});
+
+        ggml_tensor * keys = ggml_permute(ctx, k, 0, 2, 1, 3);
+        ggml_tensor * queries = ggml_permute(ctx, q, 0, 2, 1, 3);
+        ggml_tensor * logits = ggml_mul_mat(ctx, keys, queries);
+        ggml_prec_set_acc(logits, GGML_PREC_F32);
+        ggml_tensor * probs = round_activation(ggml_soft_max_ext(ctx, logits, mask, 1.0f, 0.0f));
+        ggml_tensor * values = ggml_cont(ctx, ggml_permute(ctx, v, 1, 2, 0, 3));
+        cur = round_activation(ggml_mul_mat(ctx, values, probs));
+        cur = ggml_cont_2d(ctx, ggml_permute(ctx, cur, 0, 2, 1, 3), head_dim * heads, tokens);
+        hidden = round_activation(ggml_add(ctx, hidden, project(layer.wo, cur)));
+
+        cur = norm(hidden, layer.ffn_norm);
+        ggml_tensor * gate = round_activation(ggml_gelu(ctx, project(layer.ffn_gate, cur)));
+        ggml_tensor * up = project(layer.ffn_up, cur);
+        cur = round_activation(ggml_mul(ctx, gate, up));
+        hidden = round_activation(ggml_add(ctx, hidden, project(layer.ffn_down, cur)));
+    }
+
+    result.hidden = norm(hidden, output_norm);
+    return result;
+}
+
