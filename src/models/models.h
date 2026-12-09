@@ -925,6 +925,25 @@ struct llama_model_gemma : public llama_model_base {
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
 
+    struct pi05_prefix_result {
+        struct layer_kv {
+            ggml_tensor * k;
+            ggml_tensor * v;
+        };
+        ggml_tensor * hidden;
+        std::vector<layer_kv> kv;
+    };
+
+    // One sequence per call. Images [width, image_tokens] are already projected;
+    // prompt is a vector of I32 IDs. Either modality may be absent.
+    // In image-then-prompt order, valid is an F32 0/1 vector and positions
+    // is an I32 vector (inclusive cumulative sum of valid minus one).
+    // Graph nodes use F32 storage, with activation rounding to embed_type.
+    // Caller owns graph expansion and cache lifetime. KV is [head_dim, kv_heads, tokens].
+    pi05_prefix_result build_pi05_prefix(
+            ggml_context * ctx, ggml_tensor * images, ggml_tensor * prompt,
+            ggml_tensor * valid, ggml_tensor * positions, ggml_type embed_type) const;
+
     struct graph : public llm_graph_context {
         graph(const llm_graph_params & params);
     };
