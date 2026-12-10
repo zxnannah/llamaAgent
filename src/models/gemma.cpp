@@ -130,6 +130,40 @@ llama_model_gemma::graph::graph(const llm_graph_params & params) : llm_graph_con
 }
 
 llama_model_gemma::pi05_prefix_result llama_model_gemma::build_pi05_prefix(
+        ggml_context * ctx, const std::vector<pi05_image_view> & views,
+        ggml_tensor * prompt, ggml_tensor * prompt_valid, ggml_type embed_type) const {
+    GGML_ASSERT(bool(prompt) == bool(prompt_valid));
+    GGML_ASSERT(!views.empty() || prompt);
+
+    ggml_tensor * images = nullptr;
+    ggml_tensor * valid = nullptr;
+    for (const auto & view : views) {
+        auto * tokens = view.tokens;
+        GGML_ASSERT(tokens && ggml_is_matrix(tokens) && tokens->ne[0] == hparams.n_embd && tokens->ne[1] > 0);
+        GGML_ASSERT(tokens->type == GGML_TYPE_F32 || tokens->type == GGML_TYPE_BF16);
+        GGML_ASSERT(view.valid && view.valid->type == GGML_TYPE_F32 && ggml_nelements(view.valid) == 1);
+
+        if (tokens->type != GGML_TYPE_F32) {
+            tokens = ggml_cast(ctx, tokens, GGML_TYPE_F32);
+        }
+        images = images ? ggml_concat(ctx, images, tokens, 1) : tokens;
+
+        auto * patch_valid = ggml_repeat_4d(ctx, view.valid, tokens->ne[1], 1, 1, 1);
+        valid = valid ? ggml_concat(ctx, valid, patch_valid, 0) : patch_valid;
+    }
+
+    if (prompt) {
+        GGML_ASSERT(ggml_is_vector(prompt) && prompt->type == GGML_TYPE_I32 && prompt->ne[0] > 0);
+        GGML_ASSERT(ggml_is_vector(prompt_valid) && prompt_valid->type == GGML_TYPE_F32 &&
+                    prompt_valid->ne[0] == prompt->ne[0]);
+        valid = valid ? ggml_concat(ctx, valid, prompt_valid, 0) : prompt_valid;
+    }
+
+    auto * positions = ggml_cast(ctx, ggml_scale_bias(ctx, ggml_cumsum(ctx, valid), 1.0f, -1.0f), GGML_TYPE_I32);
+    return build_pi05_prefix(ctx, images, prompt, valid, positions, embed_type);
+}
+
+llama_model_gemma::pi05_prefix_result llama_model_gemma::build_pi05_prefix(
         ggml_context * ctx, ggml_tensor * images, ggml_tensor * prompt,
         ggml_tensor * valid, ggml_tensor * positions, ggml_type embed_type) const {
     const int64_t width = hparams.n_embd;
@@ -190,6 +224,7 @@ llama_model_gemma::pi05_prefix_result llama_model_gemma::build_pi05_prefix(
     ggml_tensor * mask = ggml_scale_bias(ctx, valid_pairs, -masked_logit, masked_logit);
 
     pi05_prefix_result result;
+    result.valid = valid;
     result.kv.reserve(hparams.n_layer());
     for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
         const auto & layer = layers[il];
