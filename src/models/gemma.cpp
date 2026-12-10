@@ -1,5 +1,12 @@
 #include "models.h"
 
+#include "ggml-cpp.h"
+#include "llama-impl.h"
+
+#include <algorithm>
+#include <random>
+#include <stdexcept>
+
 void llama_model_gemma::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
 
@@ -391,4 +398,343 @@ ggml_tensor * llama_model_gemma::build_pi05_action_velocity(
     ggml_prec_set_acc(velocity, GGML_PREC_F32);
     return ggml_add(ctx, velocity, output_bias);
 }
+
+struct llama_pi05 {
+    const llama_model_gemma * prefix;
+    ggml_context_ptr weights;
+    ggml_type embed_type;
+    int32_t action_dim;
+    int32_t horizon;
+    int64_t width;
+    llama_model_gemma::pi05_adarms_weights action_in;
+    llama_model_gemma::pi05_adarms_weights time_in;
+    llama_model_gemma::pi05_adarms_weights time_out;
+    llama_model_gemma::pi05_adarms_weights action_out;
+    llama_model_gemma::pi05_adarms_weights final_norm;
+    std::vector<llama_model_gemma::pi05_action_layer> layers;
+};
+
+static bool pi05_host_weight(const ggml_tensor * tensor) {
+    return tensor && tensor->data && tensor->buffer && ggml_backend_buffer_is_host(tensor->buffer);
+}
+
+llama_pi05 * llama_pi05_load(const llama_model * prefix_model, const char * expert_path) {
+    const auto * prefix = dynamic_cast<const llama_model_gemma *>(prefix_model);
+    if (!prefix || !expert_path) {
+        return nullptr;
+    }
+
+    try {
+        auto model = std::make_unique<llama_pi05>();
+        model->prefix = prefix;
+        ggml_context * weights = nullptr;
+        const gguf_context_ptr file(gguf_init_from_file(expert_path, {false, &weights}));
+        model->weights.reset(weights);
+        if (!file || !weights) {
+            return nullptr;
+        }
+
+        const auto u32 = [&](const char * key) {
+            const auto id = gguf_find_key(file.get(), key);
+            if (id < 0 || gguf_get_kv_type(file.get(), id) != GGUF_TYPE_UINT32) {
+                throw std::runtime_error(std::string("missing uint32 metadata ") + key);
+            }
+            return gguf_get_val_u32(file.get(), id);
+        };
+        const auto depth = u32("gemma.block_count");
+        const auto heads = u32("gemma.attention.head_count");
+        const auto kv_heads = u32("gemma.attention.head_count_kv");
+        const auto head_dim = u32("gemma.attention.key_length");
+        const auto width = u32("gemma.embedding_length");
+        const auto ffn = u32("gemma.feed_forward_length");
+        const auto horizon = u32("pi05.action_horizon");
+        const auto action_dim = u32("pi05.action_dim");
+        const auto dtype_id = gguf_find_key(file.get(), "pi05.embedding_type");
+        if (dtype_id < 0 || gguf_get_kv_type(file.get(), dtype_id) != GGUF_TYPE_STRING) {
+            throw std::runtime_error("missing string metadata pi05.embedding_type");
+        }
+        const std::string dtype = gguf_get_val_str(file.get(), dtype_id);
+        if (dtype != "f32" && dtype != "bf16") {
+            throw std::runtime_error("invalid pi05.embedding_type");
+        }
+        const auto & hp = prefix->hparams;
+        if (!depth || depth != hp.n_layer() || !kv_heads || !heads || heads % kv_heads ||
+                !head_dim || head_dim % 2 || head_dim != hp.n_embd_head_k() ||
+                head_dim != hp.n_embd_head_v() || !width || width % 2 || !ffn ||
+                !horizon || horizon > INT32_MAX || !action_dim || action_dim > INT32_MAX) {
+            throw std::runtime_error("incompatible pi0.5 prefix/action expert geometry");
+        }
+        if (!pi05_host_weight(prefix->tok_embd) || !pi05_host_weight(prefix->output_norm)) {
+            throw std::runtime_error("pi0.5 requires host-resident Gemma prefix weights");
+        }
+        for (uint32_t i = 0; i < depth; ++i) {
+            if (hp.n_head(i) != heads || hp.n_head_kv(i) != kv_heads) {
+                throw std::runtime_error("pi0.5 prefix and action expert head counts differ");
+            }
+            const auto & layer = prefix->layers[i];
+            if (!(layer.wqkv ? pi05_host_weight(layer.wqkv) :
+                    pi05_host_weight(layer.wq) && pi05_host_weight(layer.wk) && pi05_host_weight(layer.wv))) {
+                throw std::runtime_error("pi0.5 requires host-resident prefix QKV weights");
+            }
+            for (auto * weight : {layer.wo, layer.attn_norm, layer.ffn_norm,
+                                  layer.ffn_gate, layer.ffn_up, layer.ffn_down}) {
+                if (!pi05_host_weight(weight)) {
+                    throw std::runtime_error("pi0.5 requires host-resident Gemma prefix weights");
+                }
+            }
+        }
+
+        model->embed_type = dtype == "bf16" ? GGML_TYPE_BF16 : GGML_TYPE_F32;
+        model->action_dim = action_dim;
+        model->horizon = horizon;
+        model->width = width;
+
+        const auto matrix = [&](const std::string & name, int64_t in, int64_t out, ggml_type type) {
+            auto * tensor = ggml_get_tensor(weights, name.c_str());
+            if (!tensor || !ggml_is_matrix(tensor) || tensor->ne[0] != in ||
+                    tensor->ne[1] != out || tensor->type != type) {
+                throw std::runtime_error("incompatible weight " + name);
+            }
+            return tensor;
+        };
+        const auto linear = [&](const std::string & name, int64_t in, int64_t out, ggml_type type) {
+            auto * weight = matrix(name + ".weight", in, out, type);
+            auto * bias = ggml_get_tensor(weights, (name + ".bias").c_str());
+            // GGML canonicalizes [out] and [out, 1] to the same extents.
+            if (!bias || !ggml_is_vector(bias) || bias->ne[0] != out ||
+                    (bias->type != GGML_TYPE_F32 && bias->type != type)) {
+                throw std::runtime_error("incompatible bias " + name + ".bias");
+            }
+            return llama_model_gemma::pi05_adarms_weights{weight, bias};
+        };
+        model->action_in = linear("action_in_proj", action_dim, width, GGML_TYPE_F32);
+        model->time_in = linear("time_mlp_in", width, width, GGML_TYPE_F32);
+        model->time_out = linear("time_mlp_out", width, width, GGML_TYPE_F32);
+        model->action_out = linear("action_out_proj", width, action_dim, GGML_TYPE_F32);
+
+        const int64_t q_width = int64_t(head_dim) * heads;
+        const int64_t kv_width = int64_t(head_dim) * kv_heads;
+        const auto expert_type = model->embed_type;
+        model->final_norm = linear("output_norm", width, 3LL * width, expert_type);
+        model->layers.reserve(depth);
+        for (uint32_t i = 0; i < depth; ++i) {
+            const auto name = "blk." + std::to_string(i) + ".";
+            model->layers.push_back({
+                linear(name + "attn_norm", width, 3LL * width, expert_type),
+                matrix(name + "attn_q.weight", width, q_width, expert_type),
+                matrix(name + "attn_k.weight", width, kv_width, expert_type),
+                matrix(name + "attn_v.weight", width, kv_width, expert_type),
+                matrix(name + "attn_output.weight", q_width, width, expert_type),
+                linear(name + "ffn_norm", width, 3LL * width, expert_type),
+                matrix(name + "ffn_gate.weight", width, ffn, expert_type),
+                matrix(name + "ffn_up.weight", width, ffn, expert_type),
+                matrix(name + "ffn_down.weight", ffn, width, expert_type),
+            });
+        }
+        return model.release();
+    } catch (const std::exception & e) {
+        LLAMA_LOG_ERROR("%s: %s\n", __func__, e.what());
+        return nullptr;
+    }
+}
+
+void llama_pi05_free(llama_pi05 * model) {
+    delete model;
+}
+
+int32_t llama_pi05_action_dim(const llama_pi05 * model) {
+    return model ? model->action_dim : 0;
+}
+
+int32_t llama_pi05_action_horizon(const llama_pi05 * model) {
+    return model ? model->horizon : 0;
+}
+
+static ggml_context_ptr pi05_graph_context(size_t nodes) {
+    return ggml_context_ptr(ggml_init({
+        nodes * ggml_tensor_overhead() + ggml_graph_overhead_custom(nodes, false), nullptr, true,
+    }));
+}
+
+static ggml_tensor * pi05_linear_apply(ggml_context * ctx, const llama_model_gemma::pi05_adarms_weights & linear,
+                                      ggml_tensor * input) {
+    auto * out = ggml_mul_mat(ctx, linear.weight, input);
+    ggml_prec_set_acc(out, GGML_PREC_F32);
+    return ggml_add(ctx, out, linear.bias);
+}
+
+int32_t llama_pi05_sample(const llama_pi05 * model, const llama_pi05_input * input,
+                          int32_t num_steps, uint32_t seed, const float * noise, float * actions) {
+    if (!model || !input || !actions || num_steps <= 0 || !input->prefix_valid ||
+            input->n_image_tokens < 0 || input->n_prompt_tokens < 0 ||
+            (input->n_image_tokens && !input->image_embeddings) ||
+            (input->n_prompt_tokens && !input->prompt_tokens)) {
+        return -1;
+    }
+
+    const int64_t prefix_len = int64_t(input->n_image_tokens) + input->n_prompt_tokens;
+    if (prefix_len <= 0 || prefix_len > INT32_MAX) {
+        return -1;
+    }
+
+    try {
+        std::vector<int32_t> positions(prefix_len);
+        int32_t valid_count = 0;
+        for (int64_t i = 0; i < prefix_len; ++i) {
+            const float valid = input->prefix_valid[i];
+            if (valid != 0.0f && valid != 1.0f) {
+                return -1;
+            }
+            valid_count += int32_t(valid);
+            positions[i] = valid_count - 1;
+        }
+        for (int32_t i = 0; i < input->n_prompt_tokens; ++i) {
+            const auto token = input->prompt_tokens[i];
+            if (token < 0 || token >= model->prefix->tok_embd->ne[1]) {
+                return -1;
+            }
+        }
+
+        ggml_backend_ptr backend(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr));
+        if (!backend) {
+            return -1;
+        }
+        const auto buft = ggml_backend_get_default_buffer_type(backend.get());
+        const size_t depth = model->layers.size();
+        ggml_context_ptr cache_ctx(ggml_init({(2 * depth + 1) * ggml_tensor_overhead(), nullptr, true}));
+        if (!cache_ctx) {
+            return -1;
+        }
+        llama_model_gemma::pi05_prefix_result cache{};
+        ggml_backend_buffer_ptr cache_buffer;
+        {
+            const size_t nodes = 128 + 96 * depth;
+            auto ctx = pi05_graph_context(nodes);
+            if (!ctx) {
+                return -1;
+            }
+            auto * images = input->n_image_tokens ? ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32,
+                    model->prefix->hparams.n_embd, input->n_image_tokens) : nullptr;
+            auto * prompt = input->n_prompt_tokens ?
+                    ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, input->n_prompt_tokens) : nullptr;
+            auto * valid = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, prefix_len);
+            auto * pos = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, prefix_len);
+            for (auto * tensor : {images, prompt, valid, pos}) {
+                if (tensor) {
+                    ggml_set_input(tensor);
+                }
+            }
+
+            auto prefix = model->prefix->build_pi05_prefix(ctx.get(), images, prompt, valid, pos, model->embed_type);
+            auto * graph = ggml_new_graph_custom(ctx.get(), nodes, false);
+            cache.valid = ggml_dup_tensor(cache_ctx.get(), valid);
+            for (auto & layer : prefix.kv) {
+                layer.k = ggml_cont(ctx.get(), layer.k);
+                layer.v = ggml_cont(ctx.get(), layer.v);
+                ggml_set_output(layer.k);
+                ggml_set_output(layer.v);
+                ggml_build_forward_expand(graph, layer.k);
+                ggml_build_forward_expand(graph, layer.v);
+                cache.kv.push_back({ggml_dup_tensor(cache_ctx.get(), layer.k),
+                                    ggml_dup_tensor(cache_ctx.get(), layer.v)});
+            }
+
+            ggml_gallocr_ptr alloc(ggml_gallocr_new(buft));
+            cache_buffer.reset(ggml_backend_alloc_ctx_tensors(cache_ctx.get(), backend.get()));
+            if (!alloc || !cache_buffer || !ggml_gallocr_alloc_graph(alloc.get(), graph)) {
+                return -1;
+            }
+            if (images) {
+                ggml_backend_tensor_set(images, input->image_embeddings, 0, ggml_nbytes(images));
+            }
+            if (prompt) {
+                ggml_backend_tensor_set(prompt, input->prompt_tokens, 0, ggml_nbytes(prompt));
+            }
+            // In a one-layer prefix only positions and embeddings feed its KV.
+            ggml_backend_tensor_set(cache.valid, input->prefix_valid, 0, ggml_nbytes(cache.valid));
+            if (valid->buffer) {
+                ggml_backend_tensor_set(valid, input->prefix_valid, 0, ggml_nbytes(valid));
+            }
+            ggml_backend_tensor_set(pos, positions.data(), 0, ggml_nbytes(pos));
+            if (ggml_backend_graph_compute(backend.get(), graph) != GGML_STATUS_SUCCESS) {
+                return -1;
+            }
+            for (size_t i = 0; i < depth; ++i) {
+                ggml_backend_tensor_copy(prefix.kv[i].k, cache.kv[i].k);
+                ggml_backend_tensor_copy(prefix.kv[i].v, cache.kv[i].v);
+            }
+        }
+
+        const size_t nodes = 128 + 128 * depth;
+        auto ctx = pi05_graph_context(nodes);
+        if (!ctx) {
+            return -1;
+        }
+        auto * x = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, model->action_dim, model->horizon);
+        auto * time = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, model->width);
+        ggml_set_input(x);
+        ggml_set_input(time);
+        auto * tokens = pi05_linear_apply(ctx.get(), model->action_in, x);
+        auto * cond = ggml_silu(ctx.get(), pi05_linear_apply(ctx.get(), model->time_in, time));
+        cond = ggml_silu(ctx.get(), pi05_linear_apply(ctx.get(), model->time_out, cond));
+        auto * velocity = model->prefix->build_pi05_action_velocity(ctx.get(), cache, tokens, cond,
+                model->layers, model->final_norm, model->action_out.weight, model->action_out.bias, model->embed_type);
+        auto * graph = ggml_new_graph_custom(ctx.get(), nodes, false);
+        ggml_build_forward_expand(graph, velocity);
+        ggml_gallocr_ptr alloc(ggml_gallocr_new(buft));
+        if (!alloc || !ggml_gallocr_alloc_graph(alloc.get(), graph)) {
+            return -1;
+        }
+
+        std::vector<float> current(ggml_nelements(x));
+        if (noise) {
+            std::copy_n(noise, current.size(), current.begin());
+        } else {
+            std::mt19937 rng(seed);
+            std::normal_distribution<float> normal;
+            for (float & value : current) {
+                value = normal(rng);
+            }
+        }
+        std::vector<float> update(current.size());
+        std::vector<float> time_embedding(model->width);
+        const int64_t half = model->width / 2;
+        std::vector<float> frequencies(half);
+        constexpr float min_period = 0.004f;
+        constexpr float max_period = 4.0f;
+        constexpr float two_pi = 6.28318530717958647692f;
+        for (int64_t i = 0; i < half; ++i) {
+            const float fraction = half == 1 ? 0.0f : float(i) / float(half - 1);
+            const float period = min_period * std::pow(max_period / min_period, fraction);
+            frequencies[i] = (1.0f / period) * two_pi;
+        }
+
+        const float dt = -1.0f / float(num_steps);
+        for (float t = 1.0f; t >= -dt / 2.0f; t += dt) {
+            if (t + dt == t) {
+                return -1;
+            }
+            for (int64_t i = 0; i < half; ++i) {
+                const float angle = t * frequencies[i];
+                time_embedding[i] = std::sin(angle);
+                time_embedding[i + half] = std::cos(angle);
+            }
+            ggml_backend_tensor_set(x, current.data(), 0, ggml_nbytes(x));
+            ggml_backend_tensor_set(time, time_embedding.data(), 0, ggml_nbytes(time));
+            if (ggml_backend_graph_compute(backend.get(), graph) != GGML_STATUS_SUCCESS) {
+                return -1;
+            }
+            ggml_backend_tensor_get(velocity, update.data(), 0, ggml_nbytes(velocity));
+            for (size_t i = 0; i < current.size(); ++i) {
+                current[i] += dt * update[i];
+            }
+        }
+        std::copy(current.begin(), current.end(), actions);
+        return 0;
+    } catch (const std::exception & e) {
+        LLAMA_LOG_ERROR("%s: %s\n", __func__, e.what());
+        return -1;
+    }
+}
+
 

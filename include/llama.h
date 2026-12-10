@@ -561,6 +561,37 @@ extern "C" {
 
     LLAMA_API void llama_model_free(struct llama_model * model);
 
+    struct llama_pi05;
+
+    // CPU inference for one pi0.5 observation. The Gemma prefix model must
+    // keep its weights on the host and outlive the returned handle.
+    // The expert GGUF declares Gemma block count, embedding/FFN lengths, and
+    // attention head counts and key length using uint32 gemma.* metadata.
+    // It also declares uint32 pi05.action_dim and pi05.action_horizon and
+    // string pi05.embedding_type ("f32" or "bf16").
+    LLAMA_API struct llama_pi05 * llama_pi05_load(
+            const struct llama_model * prefix_model, const char * expert_path);
+    LLAMA_API void llama_pi05_free(struct llama_pi05 * model);
+
+    struct llama_pi05_input {
+        const float       * image_embeddings; // projected SigLIP, [n_image_tokens, prefix_width]
+        const llama_token * prompt_tokens;
+        const float       * prefix_valid;     // 0/1, image patches first, then prompt tokens
+        int32_t             n_image_tokens;
+        int32_t             n_prompt_tokens;
+    };
+
+    LLAMA_API int32_t llama_pi05_action_dim(const struct llama_pi05 * model);
+    LLAMA_API int32_t llama_pi05_action_horizon(const struct llama_pi05 * model);
+
+    // noise and actions are float32 [action_horizon, action_dim], width
+    // contiguous. A null noise pointer selects seeded standard normal noise.
+    // Returns 0 on success, -1 on invalid input or a backend error.
+    LLAMA_API int32_t llama_pi05_sample(
+            const struct llama_pi05 * model, const struct llama_pi05_input * input,
+            int32_t num_steps, uint32_t seed, const float * noise, float * actions);
+
+
     LLAMA_API struct llama_context * llama_init_from_model(
                      struct llama_model * model,
             struct llama_context_params   params);
