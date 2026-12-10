@@ -932,7 +932,19 @@ struct llama_model_gemma : public llama_model_base {
         };
         ggml_tensor * hidden;
         std::vector<layer_kv> kv;
+        ggml_tensor * valid; // F32 0/1 prefix vector for action suffix attention.
     };
+
+    struct pi05_image_view {
+        ggml_tensor * tokens; // Projected SigLIP output [width, patches], F32 or BF16.
+        ggml_tensor * valid;  // One F32 0/1 value for the whole view.
+    };
+
+    // One observation per call. Supply views in observation order, including
+    // masked views. Prompt IDs and their F32 0/1 mask are both optional as a pair.
+    pi05_prefix_result build_pi05_prefix(
+            ggml_context * ctx, const std::vector<pi05_image_view> & views,
+            ggml_tensor * prompt, ggml_tensor * prompt_valid, ggml_type embed_type) const;
 
     // One sequence per call. Images [width, image_tokens] are already projected;
     // prompt is a vector of I32 IDs. Either modality may be absent.
