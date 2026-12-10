@@ -1315,8 +1315,9 @@ struct mtmd_model {
     ggml_tensor * vit_merger_ds_down_w = nullptr;
     ggml_tensor * vit_merger_ds_down_b = nullptr;
 
-    // gemma3
+    // input projection
     ggml_tensor * mm_input_proj_w = nullptr;
+    ggml_tensor * mm_input_proj_b = nullptr;
     ggml_tensor * mm_soft_emb_norm_w = nullptr;
 
     // mobilenetv5 for gemma3n
