@@ -1,7 +1,16 @@
 #include "models.h"
 
 ggml_cgraph * mtmd_graph_siglip::build() {
+    const bool encoder_only = proj_type == PROJECTOR_TYPE_PI05_SIGLIP;
+    if (encoder_only) {
+        const int grid_side = hparams.image_size / patch_size;
+        GGML_ASSERT(n_patches_x == grid_side && n_patches_y == grid_side);
+    }
+
     ggml_tensor * inp = build_inp();
+    if (encoder_only) {
+        cb(inp, "after_patch_embed", -1);
+    }
 
     ggml_tensor * learned_pos_embd = model.position_embeddings;
     if (proj_type == PROJECTOR_TYPE_LFM2 || proj_type == PROJECTOR_TYPE_D1OMNI_V || proj_type == PROJECTOR_TYPE_PHI4) {
@@ -15,7 +24,11 @@ ggml_cgraph * mtmd_graph_siglip::build() {
                             learned_pos_embd,
                             nullptr);
 
-    if (proj_type == PROJECTOR_TYPE_GEMMA3) {
+    if (encoder_only) {
+        GGML_ASSERT(cur->type == GGML_TYPE_F32);
+        GGML_ASSERT(cur->ne[0] == n_embd && cur->ne[1] == n_patches && cur->ne[2] == n_batch);
+        cb(cur, "vision_patch_tokens", -1);
+    } else if (proj_type == PROJECTOR_TYPE_GEMMA3) {
         const int batch_size = 1;
         GGML_ASSERT(n_patches_x == n_patches_y);
         const int patches_per_image = n_patches_x;

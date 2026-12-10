@@ -610,6 +610,19 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
     const mtmd_image_f32_batch & imgs = *params->imgs;
     int n_batch_cur = imgs.entries.size();
 
+    if (model.proj_type == PROJECTOR_TYPE_PI05_SIGLIP) {
+        const int patch_size = model.hparams.patch_size;
+        const int grid_side = model.hparams.image_size / patch_size;
+        if (imgs.is_audio || imgs.entries.empty() ||
+            std::any_of(imgs.entries.begin(), imgs.entries.end(), [&](const mtmd_image_f32 & img) {
+                return img.nx() != imgs.entries[0].nx() || img.ny() != imgs.entries[0].ny() ||
+                       img.nx() / patch_size != grid_side || img.ny() / patch_size != grid_side;
+            })) {
+            LOG_ERR("%s: pi05_siglip requires a same-size RGB batch matching the learned patch grid\n", __func__);
+            return false;
+        }
+    }
+
     // [QWEN_VIDEO] for video models, the batch dimension is used as temporal dimension for merged frames
     if (!support_batch && n_batch_cur > model.n_temporal_merge()) {
         LOG_ERR("%s: batch size %d exceeds maximum supported batch/temporal-merge size %d\n", __func__, n_batch_cur, model.n_temporal_merge());
@@ -1846,6 +1859,7 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                 }
                 set_input_f32("inp_temb", temb);
             } break;
+        case PROJECTOR_TYPE_PI05_SIGLIP:
         case PROJECTOR_TYPE_GEMMA3:
         case PROJECTOR_TYPE_GEMMA3NV:
         case PROJECTOR_TYPE_IDEFICS3:

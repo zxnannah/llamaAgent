@@ -118,7 +118,7 @@ ggml_tensor * mtmd_graph::build_vit(
 
     if (learned_pos_embd) {
         inp = ggml_add(ctx0, inp, learned_pos_embd);
-        cb(inp, "pos_embed", -1);
+        cb(inp, proj_type == PROJECTOR_TYPE_PI05_SIGLIP ? "after_posemb" : "pos_embed", -1);
     }
 
     // flatten batch; unflatten again in attention
@@ -329,6 +329,9 @@ ggml_tensor * mtmd_graph::build_vit(
     // post-layernorm
     if (model.post_ln_w && !opts.skip_post_ln) {
         inpL = build_norm(inpL, model.post_ln_w, model.post_ln_b, norm_t, eps, -1);
+        if (proj_type == PROJECTOR_TYPE_PI05_SIGLIP) {
+            cb(inpL, "after_encoder_norm", -1);
+        }
     }
 
     // restore the batch dim
@@ -341,9 +344,22 @@ ggml_tensor * mtmd_graph::build_vit(
 // returns tensor with shape [n_embd, n_patches]
 ggml_tensor * mtmd_graph::build_inp() {
     ggml_tensor * inp_raw = build_inp_raw();
-    ggml_tensor * inp = ggml_conv_2d(ctx0, model.patch_embeddings_0, inp_raw, patch_size, patch_size, 0, 0, 1, 1);
-    inp = ggml_reshape_3d(ctx0, inp, n_patches, n_embd, n_batch);
-    inp = ggml_cont(ctx0, ggml_transpose(ctx0, inp));
+    ggml_tensor * kernel = model.patch_embeddings_0;
+    ggml_tensor * inp;
+    if (proj_type == PROJECTOR_TYPE_PI05_SIGLIP) {
+        // ggml_conv_2d lowers an F32 kernel through F16 im2col. Keep the stem in F32.
+        ggml_tensor * patches = ggml_im2col(ctx0, kernel, inp_raw, patch_size, patch_size,
+                                           0, 0, 1, 1, true, GGML_TYPE_F32);
+        const int64_t patch_dim = patches->ne[0];
+        patches = ggml_reshape_2d(ctx0, patches, patch_dim, int64_t(n_patches) * n_batch);
+        ggml_tensor * weights = ggml_reshape_2d(ctx0, kernel, patch_dim, n_embd);
+        inp = ggml_mul_mat(ctx0, weights, patches);
+        inp = ggml_reshape_3d(ctx0, inp, n_embd, n_patches, n_batch);
+    } else {
+        inp = ggml_conv_2d(ctx0, kernel, inp_raw, patch_size, patch_size, 0, 0, 1, 1);
+        inp = ggml_reshape_3d(ctx0, inp, n_patches, n_embd, n_batch);
+        inp = ggml_cont(ctx0, ggml_transpose(ctx0, inp));
+    }
     if (model.patch_bias) {
         inp = ggml_add(ctx0, inp, model.patch_bias);
         cb(inp, "patch_bias", -1);
@@ -752,6 +768,7 @@ std::unique_ptr<mtmd_graph> mtmd_get_graph_builder(mtmd_subcontext * ctx, const 
     std::unique_ptr<mtmd_graph> builder;
 
     switch (ctx->model.proj_type) {
+        case PROJECTOR_TYPE_PI05_SIGLIP:
         case PROJECTOR_TYPE_GEMMA3:
         case PROJECTOR_TYPE_IDEFICS3:
         case PROJECTOR_TYPE_COHERE2V:
