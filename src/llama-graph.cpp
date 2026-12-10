@@ -28,6 +28,28 @@
 #include <string>
 #include <unordered_set>
 
+void llm_pi05_action_inputs::set(const float * actions, float denoise_time) const {
+    GGML_ASSERT(actions && mask->ne[0] == int64_t(prefix_valid.size()) + positions->ne[0]);
+    std::vector<llama_pos> pos;
+    std::vector<float> attention_mask;
+    llama_pi05_suffix_layout(prefix_valid, positions->ne[0], pos, attention_mask);
+
+    const int64_t half = time_embedding->ne[0] / 2;
+    std::vector<float> time(2 * half);
+    for (int64_t i = 0; i < half; ++i) {
+        const float fraction = half == 1 ? 0.0f : float(i) / float(half - 1);
+        const float period = 4e-3f * std::pow(1000.0f, fraction);
+        const float angle = denoise_time * ((1.0f / period) * 6.2831853071795864769f);
+        time[i] = std::sin(angle);
+        time[half + i] = std::cos(angle);
+    }
+
+    ggml_backend_tensor_set(noisy_actions, actions, 0, ggml_nbytes(noisy_actions));
+    ggml_backend_tensor_set(time_embedding, time.data(), 0, ggml_nbytes(time_embedding));
+    ggml_backend_tensor_set(positions, pos.data(), 0, ggml_nbytes(positions));
+    ggml_backend_tensor_set(mask, attention_mask.data(), 0, ggml_nbytes(mask));
+}
+
 // dedup helpers
 
 static ggml_tensor * build_attn_inp_kq_mask(

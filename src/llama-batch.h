@@ -92,6 +92,10 @@ struct llama_ubatch {
 
 struct llama_hparams;
 
+// One pi0.5 action block. Mask rows are indexed by physical prefix slot, then action token.
+void llama_pi05_suffix_layout(const std::vector<uint8_t> & prefix_valid, uint32_t n_actions,
+                              std::vector<llama_pos> & positions, std::vector<float> & mask);
+
 // DFlash batches carry the fused target features at the encoder input width (n_embd_inp_enc size).
 // Other batches carry token embeddings (n_embd_inp size).
 size_t llama_batch_ext_select_n_embd_inp(llama_context_type ctx_type, llm_arch arch, const llama_hparams & hparams);

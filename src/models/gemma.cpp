@@ -112,15 +112,20 @@ llama_model_gemma::graph::graph(const llm_graph_params & params, const action_ex
                 auto concat_prefix = [&](ggml_tensor * prefix, ggml_tensor * suffix) {
                     GGML_ASSERT(prefix->ne[0] == suffix->ne[0] && prefix->ne[1] == suffix->ne[1] &&
                                 prefix->ne[2] + suffix->ne[2] == action_mask->ne[0] && prefix->ne[3] == 1);
+                    if (!ggml_is_contiguous(prefix)) {
+                        prefix = ggml_cont(ctx0, prefix);
+                    }
                     if (prefix->type != suffix->type) {
-                        prefix = ggml_cast(ctx0, ggml_cont(ctx0, prefix), suffix->type);
+                        prefix = ggml_cast(ctx0, prefix, suffix->type);
                     }
                     return ggml_concat(ctx0, prefix, suffix, 2);
                 };
                 auto * k = concat_prefix(action->layers[il].prefix_k, Kcur);
                 auto * v = concat_prefix(action->layers[il].prefix_v, Vcur);
                 cur = build_attn_mha(Qcur, k, v, nullptr, action_mask, nullptr, nullptr, nullptr, 0, 1.0f, il);
-                cur = ggml_mul(ctx0, build_lora_mm(layer.wo, cur, layer.wo_s), gate);
+                cur = build_lora_mm(layer.wo, cur, layer.wo_s);
+                cb(cur, "after_suffix_attn", il);
+                cur = ggml_mul(ctx0, cur, gate);
             } else {
                 cur = build_attn(inp_attn, layer.wo, nullptr, layer.wo_s,
                         Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, 1.0f, il, !cparams.causal_attn);

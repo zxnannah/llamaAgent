@@ -10,6 +10,8 @@
 #include "llama-model-loader.h"
 #include "llama-model-saver.h"
 #include "llama-model.h"
+#include "llama-kv-cache.h"
+#include "models/models.h"
 
 #include "ggml.h"
 #include "ggml-cpp.h"
@@ -34,6 +36,78 @@
 //
 // interface implementation
 //
+
+std::unique_ptr<llm_graph_context> llama_model_gemma::build_pi05_action_graph(
+        const llm_graph_params & params, const llama_kv_cache & cache, llama_seq_id seq_id,
+        const std::vector<uint8_t> & prefix_valid, const action_connection_weights & weights,
+        action_expert action, llm_pi05_action_inputs & inputs) const {
+    inputs = {};
+    const auto n_actions = params.ubatch.n_tokens;
+    const auto n_prefix = prefix_valid.size();
+    auto is_float_cache = [](ggml_type type) { return type == GGML_TYPE_F16 || type == GGML_TYPE_F32; };
+    llama_kv_cache::slot_info slots;
+    if (params.model != this || !params.res || n_actions == 0 ||
+            n_prefix + uint64_t(n_actions) > INT32_MAX ||
+            action.layers.size() != hparams.n_layer() ||
+            !is_float_cache(cache.type_k()) || !is_float_cache(cache.type_v()) ||
+            !cache.get_pi05_prefix_slots(seq_id, prefix_valid, slots)) {
+        return nullptr;
+    }
+
+    const auto action_dim = weights.in.weight ? weights.in.weight->ne[0] : 0;
+    const auto width = weights.in.weight ? weights.in.weight->ne[1] : 0;
+    auto valid_projection = [](const action_projection & p, int64_t in, int64_t out) {
+        return p.weight && p.bias && p.weight->ne[0] == in && p.weight->ne[1] == out &&
+            p.weight->ne[2] == 1 && p.weight->ne[3] == 1 && !ggml_is_transposed(p.weight) &&
+            p.bias->type == GGML_TYPE_F32 && p.bias->ne[0] == out &&
+            p.bias->ne[1] == 1 && p.bias->ne[2] == 1 && p.bias->ne[3] == 1;
+    };
+    if (action_dim <= 0 || width <= 0 || width % 2 != 0 ||
+            !valid_projection(weights.in, action_dim, width) ||
+            !valid_projection(weights.time_in, width, width) ||
+            !valid_projection(weights.time_out, width, width) ||
+            !valid_projection(weights.out, width, action_dim)) {
+        return nullptr;
+    }
+
+    auto * ctx = params.res->get_ctx();
+    inputs.noisy_actions   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, action_dim, n_actions);
+    inputs.time_embedding = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, width);
+    inputs.positions      = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_actions);
+    inputs.mask           = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_prefix + n_actions, n_actions);
+    ggml_set_input(inputs.noisy_actions);
+    ggml_set_input(inputs.time_embedding);
+    ggml_set_input(inputs.positions);
+    ggml_set_input(inputs.mask);
+    inputs.prefix_valid = prefix_valid;
+
+    auto project = [&](const action_projection & p, ggml_tensor * x) {
+        return ggml_add(ctx, ggml_mul_mat(ctx, p.weight, x), p.bias);
+    };
+    auto trace = [&](ggml_tensor * tensor, const char * name) {
+        if (params.cb) {
+            params.cb(params.ubatch, tensor, name, -1);
+        }
+    };
+    action.embeddings = project(weights.in, inputs.noisy_actions);
+    trace(action.embeddings, "after_action_in_proj");
+    auto * time_hidden = ggml_silu(ctx, project(weights.time_in, inputs.time_embedding));
+    action.condition = ggml_silu(ctx, project(weights.time_out, time_hidden));
+    trace(action.condition, "after_time_mlp");
+    action.positions = inputs.positions;
+    action.mask = inputs.mask;
+    for (size_t il = 0; il < action.layers.size(); ++il) {
+        action.layers[il].prefix_k = cache.get_prefix_k(ctx, il, n_prefix, slots);
+        action.layers[il].prefix_v = cache.get_prefix_v(ctx, il, n_prefix, slots);
+    }
+
+    auto decoder = std::make_unique<graph>(params, &action);
+    inputs.velocity = project(weights.out, params.res->get_embd());
+    trace(inputs.velocity, "action_velocity");
+    ggml_set_output(inputs.velocity);
+    ggml_build_forward_expand(params.res->get_gf(), inputs.velocity);
+    return decoder;
+}
 
 const char * llama_flash_attn_type_name(enum llama_flash_attn_type flash_attn_type) {
     switch (flash_attn_type) {

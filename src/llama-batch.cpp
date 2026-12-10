@@ -11,6 +11,23 @@
 #include <cstring>
 #include <algorithm>
 #include <sstream>
+#include <limits>
+
+void llama_pi05_suffix_layout(const std::vector<uint8_t> & prefix_valid, uint32_t n_actions,
+                              std::vector<llama_pos> & positions, std::vector<float> & mask) {
+    const size_t n_keys = prefix_valid.size() + n_actions;
+    const auto n_valid = std::count_if(prefix_valid.begin(), prefix_valid.end(), [](uint8_t v) { return v != 0; });
+    positions.resize(n_actions);
+    mask.assign(n_keys * n_actions, 0.0f);
+    for (uint32_t i = 0; i < n_actions; ++i) {
+        positions[i] = static_cast<llama_pos>(n_valid + i);
+        auto row = mask.begin() + i * n_keys;
+        std::transform(prefix_valid.begin(), prefix_valid.end(), row, [](uint8_t valid) {
+            return valid ? 0.0f : -std::numeric_limits<float>::infinity();
+        });
+        // All action tokens share one attention block and can see one another.
+    }
+}
 
 llama_batch_allocr::llama_batch_allocr(uint32_t n_pos_per_embd, bool allow_mixed) : n_pos_per_embd(n_pos_per_embd), allow_mixed(allow_mixed) {
     const char * LLAMA_BATCH_DEBUG = getenv("LLAMA_BATCH_DEBUG");

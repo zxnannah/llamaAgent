@@ -1455,6 +1455,23 @@ ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_k
             ggml_row_size(v->type, kv_size*n_embd_v_gqa)*sinfo.s0);
 }
 
+bool llama_kv_cache::get_pi05_prefix_slots(llama_seq_id seq_id, const std::vector<uint8_t> & valid, slot_info & sinfo) const {
+    if (seq_id < 0 || size_t(seq_id) >= seq_to_stream.size() || valid.empty() || valid.size() > get_size()) {
+        return false;
+    }
+    const auto stream = seq_to_stream[seq_id];
+    const auto & cells = v_cells[stream];
+    llama_pos expected = 0;
+    for (uint32_t slot = 0; slot < valid.size(); ++slot) {
+        if (valid[slot] && (cells.is_empty(slot) || !cells.seq_has(slot, seq_id) || cells.pos_get(slot) != expected++)) {
+            return false;
+        }
+    }
+    sinfo = {};
+    sinfo.s0 = sinfo.s1 = stream;
+    return true;
+}
+
 ggml_tensor * llama_kv_cache::get_prefix_k(ggml_context * ctx, int32_t il, uint32_t n_prefix_slots, const slot_info & sinfo) const {
     GGML_ASSERT(sinfo.s0 == sinfo.s1 && sinfo.s0 < n_stream && n_prefix_slots > 0 && n_prefix_slots <= get_size());
     GGML_ASSERT(type_k() == GGML_TYPE_F16 || type_k() == GGML_TYPE_F32);
