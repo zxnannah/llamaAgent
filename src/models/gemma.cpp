@@ -373,3 +373,22 @@ ggml_tensor * llama_model_gemma::build_pi05_action(
     return normalize(hidden, final_norm).first;
 }
 
+ggml_tensor * llama_model_gemma::build_pi05_action_velocity(
+        ggml_context * ctx, const pi05_prefix_result & prefix,
+        ggml_tensor * tokens, ggml_tensor * time_cond,
+        const std::vector<pi05_action_layer> & expert_layers,
+        const pi05_adarms_weights & final_norm, ggml_tensor * output_weight,
+        ggml_tensor * output_bias, ggml_type embed_type) const {
+    GGML_ASSERT(tokens && output_weight && ggml_is_matrix(output_weight) &&
+                output_weight->ne[0] == tokens->ne[0] && output_weight->type == GGML_TYPE_F32);
+    GGML_ASSERT(output_bias && ggml_is_vector(output_bias) &&
+                output_bias->ne[0] == output_weight->ne[1] && output_bias->type == GGML_TYPE_F32);
+
+    auto * hidden = build_pi05_action(ctx, prefix, tokens, time_cond, expert_layers, final_norm, embed_type);
+    // All suffix tokens are action tokens in pi05. NNX Linear promotes the
+    // normalized suffix and the F32 projection parameters to F32.
+    auto * velocity = ggml_mul_mat(ctx, output_weight, hidden);
+    ggml_prec_set_acc(velocity, GGML_PREC_F32);
+    return ggml_add(ctx, velocity, output_bias);
+}
+

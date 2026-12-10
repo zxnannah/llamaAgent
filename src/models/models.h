@@ -964,6 +964,17 @@ struct llama_model_gemma : public llama_model_base {
             const std::vector<pi05_action_layer> & expert_layers,
             const pi05_adarms_weights & final_norm, ggml_type embed_type) const;
 
+    // Connect a reusable prefix cache to one action step and project all
+    // normalized suffix tokens to F32 velocity [action_dim, horizon].
+    // The output projection takes F32 weight [expert_width, action_dim] and
+    // bias [action_dim]. Prefix cache ownership is the same as build_pi05_action.
+    ggml_tensor * build_pi05_action_velocity(
+            ggml_context * ctx, const pi05_prefix_result & prefix,
+            ggml_tensor * tokens, ggml_tensor * time_cond,
+            const std::vector<pi05_action_layer> & expert_layers,
+            const pi05_adarms_weights & final_norm, ggml_tensor * output_weight,
+            ggml_tensor * output_bias, ggml_type embed_type) const;
+
     struct pi05_image_view {
         ggml_tensor * tokens; // Projected SigLIP output [width, patches], F32 or BF16.
         ggml_tensor * valid;  // One F32 0/1 value for the whole view.
