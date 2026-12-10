@@ -431,6 +431,9 @@ public:
     uint32_t get_n_kv() const;
     uint32_t get_n_kv_rows() const;
 
+    // The action mask indexes one stream in logical prefix-then-suffix order.
+    bool has_compact_suffix(uint32_t first, uint32_t count) const;
+
     ggml_type type_k() const;
     ggml_type type_v() const;
 
