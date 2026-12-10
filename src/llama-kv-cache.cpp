@@ -3176,6 +3176,20 @@ uint32_t llama_kv_cache_context::get_n_kv_rows() const {
     return n_kv_rows;
 }
 
+bool llama_kv_cache_context::has_compact_suffix(uint32_t first, uint32_t count) const {
+    const auto & slots = sinfos.at(i_cur);
+    if (slots.idxs.size() != 1 || slots.idxs.front().size() != count ||
+            first > get_n_kv() || count > get_n_kv() - first) {
+        return false;
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        if (slots.idxs.front()[i] != first + i) {
+            return false;
+        }
+    }
+    return true;
+}
+
 ggml_type llama_kv_cache_context::type_k() const {
     return kv->type_k();
 }

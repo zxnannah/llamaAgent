@@ -1,5 +1,91 @@
 #include "models.h"
 
+#include "llama-kv-cache.h"
+
+#include <limits>
+
+ggml_tensor * llama_model_gemma::build_action_suffix(
+        const llm_graph_context & graph,
+        ggml_tensor * suffix,
+        ggml_tensor * condition,
+        ggml_tensor * positions,
+        ggml_tensor * mask,
+        const std::vector<action_layer> & layers,
+        const action_dense & final_modulation,
+        const action_dense & output) {
+    auto * ctx = graph.ctx0;
+    const int64_t width = suffix->ne[0];
+    const int64_t tokens = suffix->ne[1];
+    GGML_ASSERT(!graph.cparams.training && !graph.cparams.causal_attn);
+    GGML_ASSERT(graph.ubatch.n_seqs_unq == 1 && tokens == graph.n_tokens);
+    GGML_ASSERT(suffix->type == GGML_TYPE_F32 && suffix->ne[2] == 1 && suffix->ne[3] == 1);
+    GGML_ASSERT(condition->type == GGML_TYPE_F32 && condition->ne[0] == width &&
+            condition->ne[1] == 1 && condition->ne[2] == 1 && condition->ne[3] == 1);
+    GGML_ASSERT(mask->type == GGML_TYPE_F32 && mask->ne[0] >= tokens &&
+            mask->ne[1] == tokens && mask->ne[2] == 1 && mask->ne[3] == 1);
+    GGML_ASSERT(layers.size() == size_t(graph.n_layer) && graph.norm_rms_eps == 1e-6f);
+
+    auto * attn = graph.build_attn_inp_kv();
+    const auto * cache = attn->mctx;
+    auto * cache_mask = attn->self_attn_mask.raw;
+    GGML_ASSERT(!attn->self_attn_mask.rows && mask->ne[0] <= cache_mask->ne[0]);
+    GGML_ASSERT(cache->has_compact_suffix(mask->ne[0] - tokens, tokens));
+
+    // The caller's mask covers logical slots only. Exclude every padded cache slot.
+    const int64_t padding = cache_mask->ne[0] - mask->ne[0];
+    if (mask->type != cache_mask->type) {
+        mask = ggml_cast(ctx, mask, cache_mask->type);
+    }
+    if (padding > 0) {
+        auto * tail = ggml_view_2d(ctx, cache_mask, padding, tokens, cache_mask->nb[1], 0);
+        tail = ggml_fill(ctx, tail, -std::numeric_limits<float>::infinity());
+        mask = ggml_concat(ctx, mask, tail, 0);
+    }
+
+    auto dense = [&](const action_dense & weights, ggml_tensor * x) {
+        return ggml_add(ctx, graph.build_lora_mm(weights.weight, x), weights.bias);
+    };
+    auto normalize = [&](ggml_tensor * x, const action_dense & weights, int il) {
+        GGML_ASSERT(weights.weight->ne[1] == 3 * width && weights.bias->ne[0] == 3 * width);
+        auto * modulation = dense(weights, condition);
+        const size_t stride = width * ggml_element_size(modulation);
+        auto * scale = ggml_view_1d(ctx, modulation, width, 0);
+        auto * shift = ggml_view_1d(ctx, modulation, width, stride);
+        auto * gate  = ggml_view_1d(ctx, modulation, width, 2 * stride);
+        auto * norm = graph.build_norm(x, nullptr, nullptr, LLM_NORM_RMS, il);
+        norm = ggml_add(ctx, ggml_mul(ctx, norm, ggml_scale_bias(ctx, scale, 1.0f, 1.0f)), shift);
+        graph.cb(norm, "after_adarms_norm", il);
+        return std::make_pair(norm, gate);
+    };
+
+    auto * cur = suffix;
+    for (int il = 0; il < graph.n_layer; ++il) {
+        const auto & layer = layers[il];
+        const auto & w = layer.projections;
+        auto [pre_attn, attn_gate] = normalize(cur, layer.attn_modulation, il);
+        const int64_t head_dim = graph.hparams.n_embd_head_k(il);
+        auto [q, k, v] = graph.build_qkv(w, pre_attn, head_dim,
+                graph.hparams.n_head(il), graph.hparams.n_head_kv(il), il);
+        q = ggml_scale(ctx, graph.build_rope(q, positions, il), 1.0f / sqrtf(float(head_dim)));
+        k = graph.build_rope(k, positions, il);
+        auto * delta = graph.build_attn(attn, w.wo, nullptr, w.wo_s,
+                q, k, v, nullptr, nullptr, nullptr, 1.0f, il, false, mask);
+        cur = ggml_add(ctx, cur, ggml_mul(ctx, delta, attn_gate));
+        graph.cb(cur, "after_gated_residual", il);
+
+        auto [pre_ffn, ffn_gate] = normalize(cur, layer.ffn_modulation, il);
+        delta = graph.build_ffn(pre_ffn, w.ffn_up, nullptr, nullptr,
+                w.ffn_gate, nullptr, nullptr, w.ffn_down, nullptr, nullptr,
+                nullptr, LLM_FFN_GELU, LLM_FFN_PAR, il);
+        cur = ggml_add(ctx, cur, ggml_mul(ctx, delta, ffn_gate));
+        graph.cb(cur, "after_gated_residual", il);
+    }
+
+    cur = dense(output, normalize(cur, final_modulation, -1).first);
+    graph.cb(cur, "action_output", -1);
+    return cur;
+}
+
 void llama_model_gemma::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
 

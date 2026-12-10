@@ -922,6 +922,29 @@ struct llama_model_minicpm3 : public llama_model_base {
 
 struct llama_model_gemma : public llama_model_base {
     llama_model_gemma(const struct llama_model_params & params) : llama_model_base(params) {}
+
+    struct action_dense {
+        ggml_tensor * weight;
+        ggml_tensor * bias;
+    };
+
+    struct action_layer {
+        const llama_layer & projections;
+        action_dense attn_modulation;
+        action_dense ffn_modulation;
+    };
+
+    // Inputs and converted weights belong to the caller, as does the KV slot lifecycle.
+    // Use one non-causal sequence with prefix slots followed by suffix slots.
+    static ggml_tensor * build_action_suffix(
+            const llm_graph_context & graph,
+            ggml_tensor * suffix,
+            ggml_tensor * condition,
+            ggml_tensor * positions,
+            ggml_tensor * mask,
+            const std::vector<action_layer> & layers,
+            const action_dense & final_modulation,
+            const action_dense & output);
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
 
