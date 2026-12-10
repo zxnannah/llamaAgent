@@ -44,15 +44,17 @@ llama_model_gemma::graph::graph(const llm_graph_params & params) : llm_graph_con
     ggml_tensor * cur;
     ggml_tensor * inpL;
 
-    inpL = build_inp_embd(model.tok_embd);
-
-    inpL = ggml_scale(ctx0, inpL, sqrtf(n_embd));
+    // Prefix prefill uses a single non-causal batch of image rows and text IDs.
+    const bool prefix_prefill = !cparams.causal_attn;
+    const float embd_scale = sqrtf(n_embd);
+    inpL = build_inp_embd(model.tok_embd, embd_scale, prefix_prefill ? 1.0f : embd_scale);
     cb(inpL, "inp_scaled", -1);
 
     // inp_pos - contains the positions
     ggml_tensor * inp_pos = build_inp_pos();
 
     auto * inp_attn = build_attn_inp_kv();
+    inp_attn->trace_prefix_kv = prefix_prefill;
 
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
