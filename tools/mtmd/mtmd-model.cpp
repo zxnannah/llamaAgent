@@ -616,6 +616,19 @@ struct mtmd_model_loader {
                         const int warmup_side = (int) std::sqrt((double) std::min(256, hparams.dsv4_max_n_token));
                         hparams.set_warmup_n_tokens(warmup_side * warmup_side);
                     } break;
+                case PROJECTOR_TYPE_PI05_SIGLIP:
+                    {
+                        if (!is_vision || hparams.image_size < 14 ||
+                            hparams.patch_size != 14 || hparams.n_embd != 1152 ||
+                            hparams.n_layer != 27 || hparams.n_ff != 4304 ||
+                            hparams.n_head != 16 || hparams.n_head_kv != 16 ||
+                            (hparams.n_embd_head != 0 && hparams.n_embd_head != 72)) {
+                            throw std::runtime_error("pi05_siglip requires a So400m/14 vision tower");
+                        }
+                        hparams.eps = 1e-6f;
+                        hparams.ffn_op = FFN_GELU;
+                        log_ffn_op = "gelu";
+                    } break;
                 case PROJECTOR_TYPE_GEMMA3:
                     {
                         // default value (used by all model sizes in gemma 3 family)
@@ -2288,6 +2301,25 @@ struct mtmd_model_loader {
                     model.mm_post_norm_b = get_tensor(mtmd_format(TN_MM_POST_NORM, "bias"), false);
                     model.mm_patch_merger_w = get_tensor(mtmd_format(TN_MM_PATCH_MERGER, "weight"));
                     model.mm_patch_merger_b = get_tensor(mtmd_format(TN_MM_PATCH_MERGER, "bias"));
+                } break;
+            case PROJECTOR_TYPE_PI05_SIGLIP:
+                {
+                    const int64_t side = hparams.image_size / hparams.patch_size;
+                    if (!model.position_embeddings || model.position_embeddings->type != GGML_TYPE_F32 ||
+                        model.position_embeddings->ne[0] != hparams.n_embd ||
+                        model.position_embeddings->ne[1] != side * side ||
+                        model.position_embeddings->ne[2] != 1 || model.position_embeddings->ne[3] != 1) {
+                        throw std::runtime_error("pi05_siglip requires an F32 learned position table matching the patch grid");
+                    }
+                    if (model.patch_embeddings_0->type != GGML_TYPE_F32 ||
+                        model.patch_embeddings_0->ne[0] != hparams.patch_size ||
+                        model.patch_embeddings_0->ne[1] != hparams.patch_size ||
+                        model.patch_embeddings_0->ne[2] != 3 ||
+                        model.patch_embeddings_0->ne[3] != hparams.n_embd ||
+                        !model.patch_bias || !model.post_ln_w || !model.post_ln_b ||
+                        model.class_embedding || model.pre_ln_w || model.pre_ln_b) {
+                        throw std::runtime_error("pi05_siglip requires the F32 patch stem and final encoder LayerNorm");
+                    }
                 } break;
             case PROJECTOR_TYPE_GEMMA3:
                 {
@@ -4791,6 +4823,7 @@ int mtmd_model::n_output_tokens(const mtmd_image_f32 * img) const {
     projector_type proj = proj_type;
 
     switch (proj) {
+        case PROJECTOR_TYPE_PI05_SIGLIP:
         case PROJECTOR_TYPE_MLP:
         case PROJECTOR_TYPE_MLP_NORM:
         case PROJECTOR_TYPE_JANUS_PRO:
@@ -5194,6 +5227,8 @@ size_t mtmd_model::cbx_read_tensor(const char * name, float * out, size_t n_max)
 
 int mtmd_model::n_mmproj_embd() const {
     switch (proj_type) {
+        case PROJECTOR_TYPE_PI05_SIGLIP:
+            return hparams.n_embd;
         case PROJECTOR_TYPE_LDP:
             return mm_model_block_1_block_2_1_b->ne[0];
         case PROJECTOR_TYPE_LDPV2:
