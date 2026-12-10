@@ -928,6 +928,29 @@ struct llama_model_gemma : public llama_model_base {
         ggml_tensor * bias;
     };
 
+    struct action_connection_weights {
+        action_dense action_in;
+        action_dense time_in;
+        action_dense time_out;
+    };
+
+    struct action_connection {
+        ggml_tensor * suffix;
+        ggml_tensor * condition;
+        ggml_tensor * mask;
+    };
+
+    // F32 noisy actions [action_dim, horizon] and scalar time. prefix_mask is one
+    // additive F32 row in logical KV order (0 for valid, -inf for masked), or null
+    // for an empty prefix. The caller supplies positions via the decode ubatch
+    // (start at the number of valid prefix tokens) and owns all input lifetimes.
+    static action_connection build_action_connection(
+            const llm_graph_context & graph,
+            ggml_tensor * noisy_actions,
+            ggml_tensor * time,
+            ggml_tensor * prefix_mask,
+            const action_connection_weights & weights);
+
     struct action_layer {
         const llama_layer & projections;
         action_dense attn_modulation;
