@@ -616,6 +616,20 @@ struct mtmd_model_loader {
                         const int warmup_side = (int) std::sqrt((double) std::min(256, hparams.dsv4_max_n_token));
                         hparams.set_warmup_n_tokens(warmup_side * warmup_side);
                     } break;
+                case PROJECTOR_TYPE_PI05_SIGLIP:
+                    {
+                        if (!is_vision || hparams.patch_size != 14 || hparams.image_size < hparams.patch_size ||
+                            hparams.n_embd != 1152 || hparams.n_layer != 27 || hparams.n_ff != 4304 ||
+                            hparams.n_head != 16 || hparams.n_head_kv != 16 ||
+                            (hparams.n_embd_head != 0 && hparams.n_embd_head != 72) ||
+                            hparams.projection_dim != hparams.n_embd) {
+                            throw std::runtime_error("invalid pi05_siglip So400m/14 encoder metadata");
+                        }
+                        hparams.eps = 1e-6f; // Flax LayerNorm default
+                        hparams.ffn_op = FFN_GELU; // JAX gelu defaults to the tanh approximation
+                        log_ffn_op = "gelu";
+                        hparams.n_merge = 1;
+                    } break;
                 case PROJECTOR_TYPE_GEMMA3:
                     {
                         // default value (used by all model sizes in gemma 3 family)
@@ -1624,13 +1638,14 @@ struct mtmd_model_loader {
             return v[0];
         };
 
+        const bool is_pi05_siglip = model.proj_type == PROJECTOR_TYPE_PI05_SIGLIP;
         model.class_embedding = get_tensor(TN_CLASS_EMBD, false);
 
         model.pre_ln_w = get_tensor(mtmd_format(TN_LN_PRE, prefix, "weight"), false);
         model.pre_ln_b = get_tensor(mtmd_format(TN_LN_PRE, prefix, "bias"),   false);
 
-        model.post_ln_w = get_tensor(mtmd_format(TN_LN_POST, prefix, "weight"), false);
-        model.post_ln_b = get_tensor(mtmd_format(TN_LN_POST, prefix, "bias"),   false);
+        model.post_ln_w = get_tensor(mtmd_format(TN_LN_POST, prefix, "weight"), is_pi05_siglip);
+        model.post_ln_b = get_tensor(mtmd_format(TN_LN_POST, prefix, "bias"),   is_pi05_siglip);
 
         // every vision encoder starts with a patch embedding, except the ones with their own stem
         const bool has_patch_embd = (
@@ -1639,14 +1654,14 @@ struct mtmd_model_loader {
             model.proj_type != PROJECTOR_TYPE_DEEPSEEKOCR &&
             model.proj_type != PROJECTOR_TYPE_DEEPSEEKOCR2);
 
-        model.patch_bias = get_tensor(TN_PATCH_BIAS, false);
+        model.patch_bias = get_tensor(TN_PATCH_BIAS, is_pi05_siglip);
         model.patch_embeddings_0 = get_tensor(TN_PATCH_EMBD,   has_patch_embd);
         model.patch_embeddings_1 = get_tensor(TN_PATCH_EMBD_1, false);
 
         model.norm_embd_w = get_tensor(mtmd_format(TN_NORM_EMBD, "weight"), false);
         model.norm_embd_b = get_tensor(mtmd_format(TN_NORM_EMBD, "bias"),   false);
 
-        model.position_embeddings = get_tensor(mtmd_format(TN_POS_EMBD, prefix), false);
+        model.position_embeddings = get_tensor(mtmd_format(TN_POS_EMBD, prefix), is_pi05_siglip);
 
         // lfm3vl
         model.lfm3vl_embedding_norm_w = get_tensor(mtmd_format(TN_LFM3VL_EMBEDDING_NORM, prefix, "weight"), false);
@@ -1673,28 +1688,28 @@ struct mtmd_model_loader {
             // lfm3vl / lfm3a conv layers have no attention tensors
             const bool o_w_required = model.proj_type != PROJECTOR_TYPE_LFM3VL
                                    && model.proj_type != PROJECTOR_TYPE_LFM3A;
-            layer.k_w    = get_tensor(mtmd_format(TN_ATTN_K,      prefix, il, "weight"), false);
-            layer.q_w    = get_tensor(mtmd_format(TN_ATTN_Q,      prefix, il, "weight"), false);
-            layer.v_w    = get_tensor(mtmd_format(TN_ATTN_V,      prefix, il, "weight"), false);
+            layer.k_w    = get_tensor(mtmd_format(TN_ATTN_K,      prefix, il, "weight"), is_pi05_siglip);
+            layer.q_w    = get_tensor(mtmd_format(TN_ATTN_Q,      prefix, il, "weight"), is_pi05_siglip);
+            layer.v_w    = get_tensor(mtmd_format(TN_ATTN_V,      prefix, il, "weight"), is_pi05_siglip);
             layer.o_w    = get_tensor(mtmd_format(TN_ATTN_OUTPUT, prefix, il, "weight"), o_w_required);
             layer.qkv_w  = get_tensor(mtmd_format(TN_ATTN_QKV,    prefix, il, "weight"), false);
             layer.k_norm = get_tensor(mtmd_format(TN_ATTN_K_NORM, prefix, il, "weight"), false);
             layer.q_norm = get_tensor(mtmd_format(TN_ATTN_Q_NORM, prefix, il, "weight"), false);
-            layer.ln_1_w = get_tensor(mtmd_format(TN_LN_1,        prefix, il, "weight"), false);
-            layer.ln_2_w = get_tensor(mtmd_format(TN_LN_2,        prefix, il, "weight"), false);
+            layer.ln_1_w = get_tensor(mtmd_format(TN_LN_1,        prefix, il, "weight"), is_pi05_siglip);
+            layer.ln_2_w = get_tensor(mtmd_format(TN_LN_2,        prefix, il, "weight"), is_pi05_siglip);
             layer.ls_1_w        = get_tensor(mtmd_format(TN_LS_1,         prefix, il, "weight"), false); // no bias
             layer.ls_2_w        = get_tensor(mtmd_format(TN_LS_2,         prefix, il, "weight"), false); // no bias
             layer.ls_out_w      = get_tensor(mtmd_format(TN_LS_OUT,        prefix, il, "weight"), false); // no bias
             layer.attn_post_norm_w = get_tensor(mtmd_format(TN_ATTN_POST_NORM, prefix, il, "weight"), false); // no bias
             layer.ff_post_norm_w   = get_tensor(mtmd_format(TN_FFN_POST_NORM,  prefix, il, "weight"), false); // no bias
 
-            layer.k_b    = get_tensor(mtmd_format(TN_ATTN_K,      prefix, il, "bias"), false);
-            layer.q_b    = get_tensor(mtmd_format(TN_ATTN_Q,      prefix, il, "bias"), false);
-            layer.v_b    = get_tensor(mtmd_format(TN_ATTN_V,      prefix, il, "bias"), false);
-            layer.o_b    = get_tensor(mtmd_format(TN_ATTN_OUTPUT, prefix, il, "bias"), false);
+            layer.k_b    = get_tensor(mtmd_format(TN_ATTN_K,      prefix, il, "bias"), is_pi05_siglip);
+            layer.q_b    = get_tensor(mtmd_format(TN_ATTN_Q,      prefix, il, "bias"), is_pi05_siglip);
+            layer.v_b    = get_tensor(mtmd_format(TN_ATTN_V,      prefix, il, "bias"), is_pi05_siglip);
+            layer.o_b    = get_tensor(mtmd_format(TN_ATTN_OUTPUT, prefix, il, "bias"), is_pi05_siglip);
             layer.qkv_b  = get_tensor(mtmd_format(TN_ATTN_QKV,    prefix, il, "bias"), false);
-            layer.ln_1_b = get_tensor(mtmd_format(TN_LN_1,        prefix, il, "bias"), false);
-            layer.ln_2_b = get_tensor(mtmd_format(TN_LN_2,        prefix, il, "bias"), false);
+            layer.ln_1_b = get_tensor(mtmd_format(TN_LN_1,        prefix, il, "bias"), is_pi05_siglip);
+            layer.ln_2_b = get_tensor(mtmd_format(TN_LN_2,        prefix, il, "bias"), is_pi05_siglip);
 
             // MoE ffn (dots3note vision pyramid blocks); replaces the dense ffn when present
             layer.ff_gate_inp_w  = get_tensor(mtmd_format(TN_FFN_GATE_INP,  prefix, il, "weight"), false);
@@ -1706,11 +1721,11 @@ struct mtmd_model_loader {
 
             // ffn
             layer.ff_up_w   = get_tensor(mtmd_format(TN_FFN_UP,   prefix, il, "weight"), !is_moe);
-            layer.ff_up_b   = get_tensor(mtmd_format(TN_FFN_UP,   prefix, il, "bias"),   false);
+            layer.ff_up_b   = get_tensor(mtmd_format(TN_FFN_UP,   prefix, il, "bias"),   is_pi05_siglip);
             layer.ff_gate_w = get_tensor(mtmd_format(TN_FFN_GATE, prefix, il, "weight"), false);
             layer.ff_gate_b = get_tensor(mtmd_format(TN_FFN_GATE, prefix, il, "bias"),   false);
             layer.ff_down_w = get_tensor(mtmd_format(TN_FFN_DOWN, prefix, il, "weight"), !is_moe);
-            layer.ff_down_b = get_tensor(mtmd_format(TN_FFN_DOWN, prefix, il, "bias"),   false);
+            layer.ff_down_b = get_tensor(mtmd_format(TN_FFN_DOWN, prefix, il, "bias"),   is_pi05_siglip);
 
             // mimovl per-head attention sink bias
             layer.attn_sinks = get_tensor(mtmd_format(TN_ATTN_SINKS, prefix, il), false);
@@ -2288,6 +2303,22 @@ struct mtmd_model_loader {
                     model.mm_post_norm_b = get_tensor(mtmd_format(TN_MM_POST_NORM, "bias"), false);
                     model.mm_patch_merger_w = get_tensor(mtmd_format(TN_MM_PATCH_MERGER, "weight"));
                     model.mm_patch_merger_b = get_tensor(mtmd_format(TN_MM_PATCH_MERGER, "bias"));
+                } break;
+            case PROJECTOR_TYPE_PI05_SIGLIP:
+                {
+                    const int side = hparams.image_size / hparams.patch_size;
+                    const ggml_tensor * kernel = model.patch_embeddings_0;
+                    const ggml_tensor * pos = model.position_embeddings;
+                    if (model.class_embedding || model.pre_ln_w ||
+                        kernel->type != GGML_TYPE_F32 ||
+                        kernel->ne[0] != hparams.patch_size || kernel->ne[1] != hparams.patch_size ||
+                        kernel->ne[2] != 3 || kernel->ne[3] != hparams.n_embd ||
+                        model.patch_bias->type != GGML_TYPE_F32 || model.patch_bias->ne[0] != hparams.n_embd ||
+                        model.patch_bias->ne[1] != 1 || model.patch_bias->ne[2] != 1 || model.patch_bias->ne[3] != 1 ||
+                        pos->type != GGML_TYPE_F32 || pos->ne[0] != hparams.n_embd ||
+                        pos->ne[1] != side * side || pos->ne[2] != 1 || pos->ne[3] != 1) {
+                        throw std::runtime_error("invalid pi05_siglip stem, position embeddings or extra tokens");
+                    }
                 } break;
             case PROJECTOR_TYPE_GEMMA3:
                 {
@@ -4791,6 +4822,7 @@ int mtmd_model::n_output_tokens(const mtmd_image_f32 * img) const {
     projector_type proj = proj_type;
 
     switch (proj) {
+        case PROJECTOR_TYPE_PI05_SIGLIP:
         case PROJECTOR_TYPE_MLP:
         case PROJECTOR_TYPE_MLP_NORM:
         case PROJECTOR_TYPE_JANUS_PRO:
@@ -5240,6 +5272,8 @@ int mtmd_model::n_mmproj_embd() const {
             return mm_1_w->ne[1];
         case PROJECTOR_TYPE_STEP3VL:
             return mm_model_proj->ne[1];
+        case PROJECTOR_TYPE_PI05_SIGLIP:
+            return hparams.n_embd;
         case PROJECTOR_TYPE_GEMMA3:
         case PROJECTOR_TYPE_GEMMA3NV:
             return mm_input_proj_w->ne[0];
