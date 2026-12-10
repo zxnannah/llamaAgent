@@ -15,8 +15,13 @@ ggml_cgraph * mtmd_graph_siglip::build() {
                             learned_pos_embd,
                             nullptr);
 
-    if (proj_type == PROJECTOR_TYPE_PI05_SIGLIP) {
-        // The per-token Dense head belongs to the vision connection.
+    if (projector_uses_pi05_siglip(proj_type)) {
+        if (proj_type == PROJECTOR_TYPE_PI05_IDENTITY) {
+            // Flax Dense acts on each patch independently, including across the batch.
+            cur = build_mm(model.mm_input_proj_w, cur);
+            cur = ggml_add(ctx0, cur, model.mm_input_proj_b);
+            cb(cur, "after_linear_head", -1);
+        }
         ggml_build_forward_expand(gf, cur);
         return gf;
     }

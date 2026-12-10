@@ -1185,6 +1185,7 @@ struct mtmd_context {
                     image_preproc = std::make_unique<mtmd_image_preprocessor_fixed_size>(models.v.get());
                 } break;
             case PROJECTOR_TYPE_PI05_SIGLIP:
+            case PROJECTOR_TYPE_PI05_IDENTITY:
                 image_preproc = std::make_unique<mtmd_image_preprocessor_fixed_size>(models.v.get());
                 break;
             case PROJECTOR_TYPE_GEMMA3:
@@ -4675,6 +4676,10 @@ bool mtmd_decode_use_non_causal(const mtmd_context * ctx, const mtmd_input_chunk
         proj_type = ctx->proj_type_a();
     }
     switch (proj_type) {
+        case PROJECTOR_TYPE_PI05_IDENTITY:
+            // The caller must prefill the complete image/text prefix in one pass.
+            // The per-chunk decoder cannot provide bidirectional prefix attention.
+            return false;
         case PROJECTOR_TYPE_GEMMA4V:
             {
                 // E2B (n_embd = 1536) and E4B (n_embd = 2560) always use causal

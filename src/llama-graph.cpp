@@ -2915,7 +2915,9 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
         cur = ggml_scale(ctx0, cur, hparams.f_embedding_scale);
     }
 
-    // scale the token rows only, applied after the select so that the graph is the same for any batch contents
+    // Scale only token lookup rows. Gemma's sqrt(n_embd) must leave projected
+    // image patches unchanged, including in a mixed image/text batch.
+    // Apply after selection to keep the same graph for all batch contents.
     inp->scale_tok = tok_scale*(scale_tok_only ? hparams.f_embedding_scale : 1.0f);
     if (inp->scale_tok != 1.0f) {
         inp->scale_rows = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1, ubatch.n_tokens);
