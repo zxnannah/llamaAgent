@@ -1455,6 +1455,25 @@ ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_k
             ggml_row_size(v->type, kv_size*n_embd_v_gqa)*sinfo.s0);
 }
 
+ggml_tensor * llama_kv_cache::get_prefix_k(ggml_context * ctx, int32_t il, uint32_t n_prefix_slots, const slot_info & sinfo) const {
+    GGML_ASSERT(sinfo.s0 == sinfo.s1 && sinfo.s0 < n_stream && n_prefix_slots > 0 && n_prefix_slots <= get_size());
+    GGML_ASSERT(type_k() == GGML_TYPE_F16 || type_k() == GGML_TYPE_F32);
+    return get_k(ctx, il, n_prefix_slots, sinfo);
+}
+
+ggml_tensor * llama_kv_cache::get_prefix_v(ggml_context * ctx, int32_t il, uint32_t n_prefix_slots, const slot_info & sinfo) const {
+    GGML_ASSERT(sinfo.s0 == sinfo.s1 && sinfo.s0 < n_stream && n_prefix_slots > 0 && n_prefix_slots <= get_size());
+    GGML_ASSERT(type_v() == GGML_TYPE_F16 || type_v() == GGML_TYPE_F32);
+    auto * v = get_v(ctx, il, n_prefix_slots, sinfo);
+    if (v_trans) {
+        // [slot, head, element, stream] -> [element, head, slot, stream].
+        v = ggml_permute(ctx, v, 2, 1, 0, 3);
+    }
+    GGML_ASSERT(v->ne[0] == hparams.n_embd_head_v(il) && v->ne[1] == hparams.n_head_kv(il) &&
+                v->ne[2] == n_prefix_slots && v->ne[3] == 1);
+    return v;
+}
+
 static bool is_type_scaled(ggml_type type) {
     return type == GGML_TYPE_F8_E4M3;
 }

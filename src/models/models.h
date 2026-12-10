@@ -925,8 +925,31 @@ struct llama_model_gemma : public llama_model_base {
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
 
+    struct adarms_weights {
+        ggml_tensor * kernel; // [width, 3*width]
+        ggml_tensor * bias;   // [3*width]
+    };
+
+    struct action_layer {
+        llama_layer weights;
+        adarms_weights attn_norm;
+        adarms_weights ffn_norm;
+        ggml_tensor * prefix_k;
+        ggml_tensor * prefix_v;
+    };
+
+    struct action_expert {
+        // One sequence per graph. Inputs belong to params.res's ggml context.
+        ggml_tensor * embeddings; // F32 [expert_width, suffix_tokens]
+        ggml_tensor * condition;  // F32 [expert_width]
+        ggml_tensor * positions;  // I32 [suffix_tokens]
+        ggml_tensor * mask;       // F32 [prefix_slots + suffix_tokens, suffix_tokens]
+        std::vector<action_layer> layers;
+        adarms_weights output_norm;
+    };
+
     struct graph : public llm_graph_context {
-        graph(const llm_graph_params & params);
+        graph(const llm_graph_params & params, const action_expert * action = nullptr);
     };
 
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;

@@ -38,35 +38,64 @@ std::unique_ptr<llm_graph_context> llama_model_gemma::build_arch_graph(const llm
     return std::make_unique<graph>(params);
 }
 
-llama_model_gemma::graph::graph(const llm_graph_params & params) : llm_graph_context(params) {
+llama_model_gemma::graph::graph(const llm_graph_params & params, const action_expert * action) : llm_graph_context(params) {
     const int64_t n_embd_head = hparams.n_embd_head_v();
 
     ggml_tensor * cur;
     ggml_tensor * inpL;
 
-    inpL = build_inp_embd(model.tok_embd);
+    const bool use_adarms = action != nullptr;
+    ggml_tensor * inp_pos;
+    ggml_tensor * inp_out_ids = nullptr;
+    llm_graph_input_attn_kv * inp_attn = nullptr;
+    ggml_tensor * action_mask = nullptr;
+    if (use_adarms) {
+        GGML_ASSERT(action->layers.size() == size_t(n_layer));
+        inpL = action->embeddings;
+        inp_pos = action->positions;
+        auto * cond = action->condition;
+        auto * mask = action->mask;
+        GGML_ASSERT(inpL->type == GGML_TYPE_F32 && inpL->ne[1] == n_tokens && inpL->ne[2] == 1 && inpL->ne[3] == 1);
+        GGML_ASSERT(cond->type == GGML_TYPE_F32 && cond->ne[0] == inpL->ne[0] &&
+                    cond->ne[1] == 1 && cond->ne[2] == 1 && cond->ne[3] == 1);
+        GGML_ASSERT(inp_pos->type == GGML_TYPE_I32 && inp_pos->ne[0] == n_tokens &&
+                    inp_pos->ne[1] == 1 && inp_pos->ne[2] == 1 && inp_pos->ne[3] == 1);
+        GGML_ASSERT(mask->type == GGML_TYPE_F32 && mask->ne[1] == n_tokens && mask->ne[2] == 1 && mask->ne[3] == 1);
+        action_mask = cparams.flash_attn ? ggml_cast(ctx0, mask, GGML_TYPE_F16) : mask;
+    } else {
+        inpL = build_inp_embd(model.tok_embd, sqrtf(n_embd));
+        cb(inpL, "after_embd_scale", -1);
+        inp_pos = build_inp_pos();
+        inp_attn = build_attn_inp_kv();
+        inp_out_ids = build_inp_out_ids();
+    }
 
-    inpL = ggml_scale(ctx0, inpL, sqrtf(n_embd));
-    cb(inpL, "inp_scaled", -1);
-
-    // inp_pos - contains the positions
-    ggml_tensor * inp_pos = build_inp_pos();
-
-    auto * inp_attn = build_attn_inp_kv();
-
-    ggml_tensor * inp_out_ids = build_inp_out_ids();
+    auto adaptive_norm = [&](ggml_tensor * x, const adarms_weights & w, ggml_tensor * & gate) {
+        const auto width = x->ne[0];
+        GGML_ASSERT(w.kernel->ne[0] == width && w.kernel->ne[1] == 3 * width &&
+                    w.kernel->ne[2] == 1 && w.kernel->ne[3] == 1);
+        GGML_ASSERT(w.bias->type == GGML_TYPE_F32 && w.bias->ne[0] == 3 * width &&
+                    w.bias->ne[1] == 1 && w.bias->ne[2] == 1 && w.bias->ne[3] == 1);
+        auto * modulation = ggml_add(ctx0, build_lora_mm(w.kernel, action->condition), w.bias);
+        const auto bytes = width * ggml_element_size(modulation);
+        auto * scale = ggml_view_1d(ctx0, modulation, width, 0);
+        auto * shift = ggml_view_1d(ctx0, modulation, width, bytes);
+        gate         = ggml_view_1d(ctx0, modulation, width, 2 * bytes);
+        auto * normed = ggml_rms_norm(ctx0, x, 1e-6f);
+        return ggml_add(ctx0, ggml_mul(ctx0, normed, ggml_scale_bias(ctx0, scale, 1.0f, 1.0f)), shift);
+    };
 
     for (int il = 0; il < n_layer; ++il) {
-        // norm
-        cur = build_norm(inpL,
-                model.layers[il].attn_norm, NULL,
-                LLM_NORM_RMS, il);
-        cb(cur, "attn_norm", il);
+        const auto & layer = use_adarms ? action->layers[il].weights : model.layers[il];
+        ggml_tensor * gate = nullptr;
+        cur = use_adarms ? adaptive_norm(inpL, action->layers[il].attn_norm, gate) :
+            build_norm(inpL, layer.attn_norm, nullptr, LLM_NORM_RMS, il);
+        cb(cur, "after_attn_norm", il);
 
         // self-attention
         {
             // compute Q and K and RoPE them
-            auto [Qcur, Kcur, Vcur] = build_qkv(model.layers[il], cur,
+            auto [Qcur, Kcur, Vcur] = build_qkv(layer, cur,
                     n_embd_head, n_head, n_head_kv, il);
 
             Qcur = build_rope(Qcur, inp_pos, il);
@@ -79,9 +108,23 @@ llama_model_gemma::graph::graph(const llm_graph_params & params) : llm_graph_con
             Qcur = ggml_scale(ctx0, Qcur, 1.0f / sqrtf(float(n_embd_head)));
             cb(Qcur, "Qcur_scaled", il);
 
-            cur = build_attn(inp_attn,
-                    model.layers[il].wo, NULL, model.layers[il].wo_s,
-                    Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, 1.0f, il);
+            if (use_adarms) {
+                auto concat_prefix = [&](ggml_tensor * prefix, ggml_tensor * suffix) {
+                    GGML_ASSERT(prefix->ne[0] == suffix->ne[0] && prefix->ne[1] == suffix->ne[1] &&
+                                prefix->ne[2] + suffix->ne[2] == action_mask->ne[0] && prefix->ne[3] == 1);
+                    if (prefix->type != suffix->type) {
+                        prefix = ggml_cast(ctx0, ggml_cont(ctx0, prefix), suffix->type);
+                    }
+                    return ggml_concat(ctx0, prefix, suffix, 2);
+                };
+                auto * k = concat_prefix(action->layers[il].prefix_k, Kcur);
+                auto * v = concat_prefix(action->layers[il].prefix_v, Vcur);
+                cur = build_attn_mha(Qcur, k, v, nullptr, action_mask, nullptr, nullptr, nullptr, 0, 1.0f, il);
+                cur = ggml_mul(ctx0, build_lora_mm(layer.wo, cur, layer.wo_s), gate);
+            } else {
+                cur = build_attn(inp_attn, layer.wo, nullptr, layer.wo_s,
+                        Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, 1.0f, il, !cparams.causal_attn);
+            }
         }
         if (il == n_layer - 1 && inp_out_ids) {
             cur  = ggml_get_rows(ctx0,  cur, inp_out_ids);
@@ -90,36 +133,43 @@ llama_model_gemma::graph::graph(const llm_graph_params & params) : llm_graph_con
         ggml_tensor * sa_out = ggml_add(ctx0, cur, inpL);
         cb(sa_out, "sa_out", il);
 
-        cur = build_norm(sa_out,
-                model.layers[il].ffn_norm, NULL,
-                LLM_NORM_RMS, il);
+        cur = use_adarms ? adaptive_norm(sa_out, action->layers[il].ffn_norm, gate) :
+            build_norm(sa_out, layer.ffn_norm, nullptr, LLM_NORM_RMS, il);
         cb(cur, "ffn_norm", il);
 
         // feed-forward network
         {
             cur = build_ffn(cur,
-                    model.layers[il].ffn_up,   NULL, NULL,
-                    model.layers[il].ffn_gate, NULL, NULL,
-                    model.layers[il].ffn_down, NULL, NULL,
+                    layer.ffn_up,   NULL, NULL,
+                    layer.ffn_gate, NULL, NULL,
+                    layer.ffn_down, NULL, NULL,
                     NULL,
                     LLM_FFN_GELU, LLM_FFN_PAR, il);
             cb(cur, "ffn_out", il);
         }
+        if (use_adarms) {
+            cur = ggml_mul(ctx0, cur, gate);
+        }
         cur = ggml_add(ctx0, cur, sa_out);
 
-        cur = build_cvec(cur, il);
+        if (!use_adarms) {
+            cur = build_cvec(cur, il);
+        }
         cb(cur, "l_out", il);
 
         // input for next layer
         inpL = cur;
     }
-    cur = inpL;
+    if (use_adarms) {
+        ggml_tensor * unused_gate = nullptr;
+        res->t_embd = adaptive_norm(inpL, action->output_norm, unused_gate);
+        cb(res->t_embd, "action_hidden", -1);
+        ggml_build_forward_expand(gf, res->t_embd);
+        return;
+    }
 
-    cur = build_norm(cur,
-            model.output_norm, NULL,
-            LLM_NORM_RMS, -1);
-
-    cb(cur, "result_norm", -1);
+    cur = build_norm(inpL, model.output_norm, nullptr, LLM_NORM_RMS, -1);
+    cb(cur, "prefix_hidden", -1);
     res->t_embd = cur;
 
     // lm_head

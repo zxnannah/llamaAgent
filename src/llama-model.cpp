@@ -2671,6 +2671,12 @@ void llama_model_base::load_tensors_hadamard() {
 }
 
 ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
+    // The Gemma virtual loader's callback owns only the declared weights.
+    if (arch == LLM_ARCH_GEMMA && ml.files.empty() && (flags & TENSOR_NOT_REQUIRED) &&
+            gguf_find_tensor(ml.metadata, tn.str().c_str()) < 0) {
+        return nullptr;
+    }
+
     const buft_list_t * buft_list_layer = nullptr;
     if (tn.bid != -1) {
         // blocks that are not model layers (e.g. the blocks of a head) go with the output
