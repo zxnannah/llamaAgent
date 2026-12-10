@@ -617,12 +617,15 @@ struct mtmd_model_loader {
                         hparams.set_warmup_n_tokens(warmup_side * warmup_side);
                     } break;
                 case PROJECTOR_TYPE_PI05_SIGLIP:
+                case PROJECTOR_TYPE_PI05_IDENTITY:
                     {
                         if (!is_vision || hparams.patch_size != 14 || hparams.image_size < hparams.patch_size ||
                             hparams.n_embd != 1152 || hparams.n_layer != 27 || hparams.n_ff != 4304 ||
                             hparams.n_head != 16 || hparams.n_head_kv != 16 ||
                             (hparams.n_embd_head != 0 && hparams.n_embd_head != 72) ||
-                            hparams.projection_dim != hparams.n_embd) {
+                            (model.proj_type == PROJECTOR_TYPE_PI05_SIGLIP
+                                ? hparams.projection_dim != hparams.n_embd
+                                : hparams.projection_dim <= 0)) {
                             throw std::runtime_error("invalid pi05_siglip So400m/14 encoder metadata");
                         }
                         hparams.eps = 1e-6f; // Flax LayerNorm default
@@ -1638,7 +1641,7 @@ struct mtmd_model_loader {
             return v[0];
         };
 
-        const bool is_pi05_siglip = model.proj_type == PROJECTOR_TYPE_PI05_SIGLIP;
+        const bool is_pi05_siglip = projector_uses_pi05_siglip(model.proj_type);
         model.class_embedding = get_tensor(TN_CLASS_EMBD, false);
 
         model.pre_ln_w = get_tensor(mtmd_format(TN_LN_PRE, prefix, "weight"), false);
@@ -2305,6 +2308,7 @@ struct mtmd_model_loader {
                     model.mm_patch_merger_b = get_tensor(mtmd_format(TN_MM_PATCH_MERGER, "bias"));
                 } break;
             case PROJECTOR_TYPE_PI05_SIGLIP:
+            case PROJECTOR_TYPE_PI05_IDENTITY:
                 {
                     const int side = hparams.image_size / hparams.patch_size;
                     const ggml_tensor * kernel = model.patch_embeddings_0;
@@ -2318,6 +2322,18 @@ struct mtmd_model_loader {
                         pos->type != GGML_TYPE_F32 || pos->ne[0] != hparams.n_embd ||
                         pos->ne[1] != side * side || pos->ne[2] != 1 || pos->ne[3] != 1) {
                         throw std::runtime_error("invalid pi05_siglip stem, position embeddings or extra tokens");
+                    }
+                    if (model.proj_type == PROJECTOR_TYPE_PI05_IDENTITY) {
+                        model.mm_input_proj_w = get_tensor(TN_MM_INP_PROJ);
+                        model.mm_input_proj_b = get_tensor(TN_MM_INP_PROJ_B);
+                        const auto * w = model.mm_input_proj_w;
+                        const auto * b = model.mm_input_proj_b;
+                        if (w->type != GGML_TYPE_F32 || w->ne[0] != hparams.n_embd ||
+                            w->ne[1] != hparams.projection_dim || w->ne[2] != 1 || w->ne[3] != 1 ||
+                            b->type != GGML_TYPE_F32 || b->ne[0] != hparams.projection_dim ||
+                            b->ne[1] != 1 || b->ne[2] != 1 || b->ne[3] != 1) {
+                            throw std::runtime_error("invalid pi05_identity Dense head weight or bias");
+                        }
                     }
                 } break;
             case PROJECTOR_TYPE_GEMMA3:
@@ -4823,6 +4839,7 @@ int mtmd_model::n_output_tokens(const mtmd_image_f32 * img) const {
 
     switch (proj) {
         case PROJECTOR_TYPE_PI05_SIGLIP:
+        case PROJECTOR_TYPE_PI05_IDENTITY:
         case PROJECTOR_TYPE_MLP:
         case PROJECTOR_TYPE_MLP_NORM:
         case PROJECTOR_TYPE_JANUS_PRO:
@@ -5274,6 +5291,8 @@ int mtmd_model::n_mmproj_embd() const {
             return mm_model_proj->ne[1];
         case PROJECTOR_TYPE_PI05_SIGLIP:
             return hparams.n_embd;
+        case PROJECTOR_TYPE_PI05_IDENTITY:
+            return hparams.projection_dim;
         case PROJECTOR_TYPE_GEMMA3:
         case PROJECTOR_TYPE_GEMMA3NV:
             return mm_input_proj_w->ne[0];

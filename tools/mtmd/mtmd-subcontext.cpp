@@ -1847,6 +1847,7 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                 set_input_f32("inp_temb", temb);
             } break;
         case PROJECTOR_TYPE_PI05_SIGLIP:
+        case PROJECTOR_TYPE_PI05_IDENTITY:
         case PROJECTOR_TYPE_GEMMA3:
         case PROJECTOR_TYPE_GEMMA3NV:
         case PROJECTOR_TYPE_IDEFICS3:
@@ -2637,6 +2638,13 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
     }
 
     if (embeddings != nullptr) {
+        if (model.proj_type == PROJECTOR_TYPE_PI05_IDENTITY &&
+            (embeddings->type != GGML_TYPE_F32 || embeddings->ne[0] != model.n_mmproj_embd() ||
+             embeddings->ne[2] != (int64_t) imgs.entries.size() || embeddings->ne[3] != 1)) {
+            LOG_ERR("%s: invalid pi05_identity embedding layout\n", __func__);
+            return false;
+        }
+
         // sanity check (assuming that all images in batch have the same number of tokens, so we only check the first one)
         const int n_tokens_out = embeddings->ne[1];
         const int expected_n_tokens_out = model.n_output_tokens(&imgs.entries[0]);
