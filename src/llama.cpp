@@ -27,6 +27,20 @@
 #include <stdexcept>
 #include <vector>
 
+int32_t llama_sample_pi05(
+        llama_context * ctx, const llama_batch_ext * prefix, int32_t num_steps,
+        uint32_t seed, const float * noise, float * actions, size_t n_actions) {
+    if (!ctx || !prefix) {
+        return -1;
+    }
+    try {
+        return ctx->sample_pi05(*prefix, num_steps, seed, noise, actions, n_actions);
+    } catch (const std::exception & e) {
+        LLAMA_LOG_ERROR("%s: %s\n", __func__, e.what());
+        return -2;
+    }
+}
+
 #if defined(_MSC_VER)
 #pragma warning(disable: 4244 4267) // possible loss of data
 #endif

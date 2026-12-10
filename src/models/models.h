@@ -953,13 +953,17 @@ struct llama_model_gemma : public llama_model_base {
         ggml_tensor * time_mlp_out = nullptr;
         ggml_tensor * time_mlp_out_b = nullptr;
 
-        // In projection mode, fill these inputs instead of the three
-        // derived tensors above. prefix_mask is in physical cache slot
-        // order, with 0 for valid prefix keys and -INFINITY for padding.
+        // In projection mode, fill these two inputs and suffix_attn_mask.
         ggml_tensor * noisy_actions = nullptr;
         ggml_tensor * denoise_time = nullptr;
-        ggml_tensor * prefix_mask = nullptr;
     };
+
+    bool pi05_enabled = false;
+    uint32_t pi05_action_dim = 32;
+    uint32_t pi05_action_horizon = 50;
+    uint32_t pi05_max_token_len = 200;
+    std::vector<llama_layer> pi05_layers;
+    pi05_action pi05_weights;
 
     // Use the prefix cache's memory context for the current suffix ubatch.
     // After allocating the graph, set positions/KV indices through res->set_inputs.

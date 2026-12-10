@@ -3,6 +3,24 @@
 void llama_model_gemma::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
 
+    ml.get_key(LLM_KV_PI05_ENABLED, pi05_enabled, false);
+    if (pi05_enabled) {
+        ml.get_key(LLM_KV_PI05_ACTION_DIM, pi05_action_dim, false);
+        ml.get_key(LLM_KV_PI05_ACTION_HORIZON, pi05_action_horizon, false);
+        ml.get_key(LLM_KV_PI05_MAX_TOKEN_LEN, pi05_max_token_len, false);
+        if (hparams.n_layer() != 18 || hparams.n_embd != 2048 ||
+            hparams.n_embd_head_k() != 256 || hparams.n_embd_head_v() != 256 ||
+            hparams.f_norm_rms_eps != 1e-6f ||
+            pi05_action_dim == 0 || pi05_action_horizon == 0 || pi05_max_token_len == 0) {
+            throw std::runtime_error("invalid pi05 Gemma backbone or action configuration");
+        }
+        for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
+            if (hparams.n_head(il) != 8 || hparams.n_head_kv(il) != 1) {
+                throw std::runtime_error("pi05 backbone and expert must share the attention head geometry");
+            }
+        }
+    }
+
     switch (hparams.n_layer()) {
         case 18: type = LLM_TYPE_2B; break;
         case 28: type = LLM_TYPE_7B; break;
@@ -32,6 +50,48 @@ void llama_model_gemma::load_arch_tensors(llama_model_loader &) {
         layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd,   n_ff}, 0);
         layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), {  n_ff, n_embd}, 0);
     }
+
+    if (!pi05_enabled) {
+        return;
+    }
+
+    // OpenPI gemma_300m. The residual width and the flattened Q width differ.
+    constexpr int64_t width = 1024;
+    constexpr int64_t ff = 4096;
+    constexpr int64_t head_dim = 256;
+    constexpr int64_t q_width = 8 * head_dim;
+    constexpr int64_t kv_width = head_dim;
+    const auto linear = [&](llm_tensor id, int64_t in, int64_t out,
+                            ggml_tensor *& w, ggml_tensor *& b, int layer = -1) {
+        w = create_tensor(tn(id, "weight", layer), {in, out}, 0);
+        b = create_tensor(tn(id, "bias", layer), {out}, 0);
+        if (b->type != GGML_TYPE_F32) {
+            throw std::runtime_error(std::string("pi05 bias must be F32: ") + b->name);
+        }
+    };
+
+    pi05_layers.resize(n_layer);
+    for (int i = 0; i < n_layer; ++i) {
+        auto & layer = pi05_layers[i];
+        layer.wq = create_tensor(tn(LLM_TENSOR_PI05_Q, "weight", i), {width, q_width}, 0);
+        layer.wk = create_tensor(tn(LLM_TENSOR_PI05_K, "weight", i), {width, kv_width}, 0);
+        layer.wv = create_tensor(tn(LLM_TENSOR_PI05_V, "weight", i), {width, kv_width}, 0);
+        layer.wo = create_tensor(tn(LLM_TENSOR_PI05_O, "weight", i), {q_width, width}, 0);
+        linear(LLM_TENSOR_PI05_ATTN_NORM, width, 3 * width, layer.attn_norm, layer.attn_norm_b, i);
+        linear(LLM_TENSOR_PI05_FFN_NORM, width, 3 * width, layer.ffn_norm, layer.ffn_norm_b, i);
+        layer.ffn_gate = create_tensor(tn(LLM_TENSOR_PI05_GATE, "weight", i), {width, ff}, 0);
+        layer.ffn_up   = create_tensor(tn(LLM_TENSOR_PI05_UP, "weight", i), {width, ff}, 0);
+        layer.ffn_down = create_tensor(tn(LLM_TENSOR_PI05_DOWN, "weight", i), {ff, width}, 0);
+    }
+
+    auto & action = pi05_weights;
+    action.layers = pi05_layers.data();
+    action.n_layers = pi05_layers.size();
+    linear(LLM_TENSOR_PI05_FINAL_NORM, width, 3 * width, action.final_norm, action.final_norm_b);
+    linear(LLM_TENSOR_PI05_IN, pi05_action_dim, width, action.in_proj, action.in_proj_b);
+    linear(LLM_TENSOR_PI05_TIME_IN, width, width, action.time_mlp_in, action.time_mlp_in_b);
+    linear(LLM_TENSOR_PI05_TIME_OUT, width, width, action.time_mlp_out, action.time_mlp_out_b);
+    linear(LLM_TENSOR_PI05_OUT, width, pi05_action_dim, action.out_proj, action.out_proj_b);
 }
 
 std::unique_ptr<llm_graph_context> llama_model_gemma::build_arch_graph(const llm_graph_params & params) const {
@@ -69,10 +129,8 @@ llama_model_gemma::graph::graph(const llm_graph_params & params, pi05_action * a
 
             action->noisy_actions = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, action_dim, n_tokens);
             action->denoise_time = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, 1);
-            action->prefix_mask = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, action->n_prefix_slots);
             ggml_set_input(action->noisy_actions);
             ggml_set_input(action->denoise_time);
-            ggml_set_input(action->prefix_mask);
 
             action->suffix_embeddings = linear(action->noisy_actions, action->in_proj, action->in_proj_b);
             const int64_t half = width / 2;
@@ -87,22 +145,17 @@ llama_model_gemma::graph::graph(const llm_graph_params & params, pi05_action * a
             action->adarms_cond = time;
             cb(action->adarms_cond, "after_time_mlp", -1);
 
-            // All action tokens share one attention block. Only the
-            // validity of the prefix keys varies across the key axis.
-            auto * prefix = ggml_repeat_4d(ctx0, action->prefix_mask, action->n_prefix_slots, n_tokens, 1, 1);
-            action->suffix_attn_mask = ggml_pad(ctx0, prefix, n_tokens, 0, 0, 0);
         } else {
             action->noisy_actions = nullptr;
             action->denoise_time = nullptr;
-            action->prefix_mask = nullptr;
             action->suffix_embeddings = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, width, n_tokens);
             action->adarms_cond = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, width);
-            action->suffix_attn_mask = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32,
-                    int64_t(action->n_prefix_slots) + n_tokens, n_tokens);
             ggml_set_input(action->suffix_embeddings);
             ggml_set_input(action->adarms_cond);
-            ggml_set_input(action->suffix_attn_mask);
         }
+        action->suffix_attn_mask = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32,
+                int64_t(action->n_prefix_slots) + n_tokens, n_tokens);
+        ggml_set_input(action->suffix_attn_mask);
         inpL = action->suffix_embeddings;
         cb(inpL, "after_action_in_proj", -1);
     } else {

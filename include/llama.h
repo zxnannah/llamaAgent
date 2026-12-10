@@ -1131,6 +1131,17 @@ extern "C" {
     // If set to true, the model will only attend to the past tokens
     LLAMA_API void llama_set_causal_attn(struct llama_context * ctx, bool causal_attn);
 
+    // Single observation on a dedicated empty context (n_seq_max = 1).
+    // Supply valid image patch rows followed by valid prompt tokens, contiguously
+    // positioned in sequence 0 starting at position 0. Omit masked inputs.
+    // noise is optional; when null, seed initializes the normal noise generator.
+    // noise and actions use [horizon, action_dim] with action_dim contiguous.
+    // n_actions is the number of floats. num_steps == 0 selects the default (10).
+    // Returns 0 on success, -1 for invalid inputs, -2 for an inference failure.
+    LLAMA_API int32_t llama_sample_pi05(
+            struct llama_context * ctx, const struct llama_batch_ext * prefix, int32_t num_steps,
+            uint32_t seed, const float * noise, float * actions, size_t n_actions);
+
     // Returns whether the context is currently using causal attention
     LLAMA_API bool llama_get_causal_attn(const struct llama_context * ctx);
 
