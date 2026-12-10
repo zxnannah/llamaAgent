@@ -1474,6 +1474,39 @@ ggml_tensor * llama_kv_cache::get_prefix_v(ggml_context * ctx, int32_t il, uint3
     return v;
 }
 
+void llama_kv_cache::copy_prefix_kv(
+        ggml_context * view_ctx, int32_t il, uint32_t n_prefix_slots, const slot_info & sinfo,
+        ggml_tensor * dst_k, ggml_tensor * dst_v) const {
+    const auto copy = [](const ggml_tensor * src, ggml_tensor * dst) {
+        GGML_ASSERT(dst && dst->op == GGML_OP_NONE && !dst->view_src && ggml_is_contiguous(dst));
+        GGML_ASSERT(src->type == dst->type && ggml_are_same_shape(src, dst));
+        GGML_ASSERT(src->view_src);
+        std::vector<uint8_t> data(ggml_nbytes(src));
+        ggml_backend_tensor_get(src->view_src, data.data(), src->view_offs, data.size());
+        if (ggml_is_contiguous(src)) {
+            ggml_backend_tensor_set(dst, data.data(), 0, data.size());
+            return;
+        }
+
+        // Cache views can have padding between slots or store V with slots as the innermost axis.
+        const size_t elem = ggml_element_size(src);
+        std::vector<uint8_t> packed(ggml_nbytes(dst));
+        for (int64_t slot = 0; slot < src->ne[2]; ++slot) {
+            for (int64_t head = 0; head < src->ne[1]; ++head) {
+                const size_t src_row = slot * src->nb[2] + head * src->nb[1];
+                const size_t dst_row = slot * dst->nb[2] + head * dst->nb[1];
+                for (int64_t i = 0; i < src->ne[0]; ++i) {
+                    std::memcpy(packed.data() + dst_row + i * elem, data.data() + src_row + i * src->nb[0], elem);
+                }
+            }
+        }
+        ggml_backend_tensor_set(dst, packed.data(), 0, packed.size());
+    };
+
+    copy(get_prefix_k(view_ctx, il, n_prefix_slots, sinfo), dst_k);
+    copy(get_prefix_v(view_ctx, il, n_prefix_slots, sinfo), dst_v);
+}
+
 static bool is_type_scaled(ggml_type type) {
     return type == GGML_TYPE_F8_E4M3;
 }

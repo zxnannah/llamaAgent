@@ -1353,6 +1353,16 @@ struct llm_graph_context {
             ggml_tensor * bias_table = nullptr,   // [n_bins, n_head_q, n_tokens]
             ggml_tensor * bias_indices = nullptr) const;
 
+    // Prefix K/V are dense graph inputs in [head_dim, kv_heads, prefix_slots, 1] order.
+    ggml_tensor * build_attn_with_prefix(
+            ggml_tensor * q,
+            ggml_tensor * k,
+            ggml_tensor * v,
+            ggml_tensor * prefix_k,
+            ggml_tensor * prefix_v,
+            ggml_tensor * mask,
+                      int il) const;
+
     llm_graph_input_attn_no_cache * build_attn_inp_no_cache() const;
 
     ggml_tensor * build_attn(

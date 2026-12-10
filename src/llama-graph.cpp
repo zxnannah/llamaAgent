@@ -3305,8 +3305,8 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         // recombine streams
         cur = ggml_cont_2d(ctx0, cur, cur->ne[0]*cur->ne[1], cur->ne[2]*cur->ne[3]);
 
-        if (!cparams.offload_kqv) {
-            // all nodes between the KV store and the attention output are run on the CPU
+        if (!cparams.offload_kqv && sched) {
+            // With direct backend execution, the caller already selects the backend.
             ggml_backend_sched_set_tensor_backend(sched, cur, backend_cpu);
         }
     }
@@ -3314,6 +3314,31 @@ ggml_tensor * llm_graph_context::build_attn_mha(
     ggml_build_forward_expand(gf, cur);
 
     return cur;
+}
+
+ggml_tensor * llm_graph_context::build_attn_with_prefix(
+        ggml_tensor * q,
+        ggml_tensor * k,
+        ggml_tensor * v,
+        ggml_tensor * prefix_k,
+        ggml_tensor * prefix_v,
+        ggml_tensor * mask,
+                  int il) const {
+    const auto concat = [&](ggml_tensor * prefix, ggml_tensor * suffix) {
+        GGML_ASSERT(prefix && prefix->op == GGML_OP_NONE && !prefix->view_src && ggml_is_contiguous(prefix));
+        GGML_ASSERT(prefix->type == GGML_TYPE_F16 || prefix->type == GGML_TYPE_F32);
+        GGML_ASSERT(prefix->ne[0] == suffix->ne[0] && prefix->ne[1] == suffix->ne[1] &&
+                    prefix->ne[2] + suffix->ne[2] == mask->ne[0] && prefix->ne[3] == 1 && suffix->ne[3] == 1);
+        ggml_set_input(prefix);
+        if (prefix->type != suffix->type) {
+            prefix = ggml_cast(ctx0, prefix, suffix->type);
+        }
+        return ggml_concat(ctx0, prefix, suffix, 2);
+    };
+
+    auto * k_all = concat(prefix_k, k);
+    auto * v_all = concat(prefix_v, v);
+    return build_attn_mha(q, k_all, v_all, nullptr, mask, nullptr, nullptr, nullptr, 0, 1.0f, il);
 }
 
 llm_graph_input_attn_no_cache * llm_graph_context::build_attn_inp_no_cache() const {

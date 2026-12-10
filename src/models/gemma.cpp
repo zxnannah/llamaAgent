@@ -90,7 +90,7 @@ llama_model_gemma::graph::graph(const llm_graph_params & params, const action_ex
         ggml_tensor * gate = nullptr;
         cur = use_adarms ? adaptive_norm(inpL, action->layers[il].attn_norm, gate) :
             build_norm(inpL, layer.attn_norm, nullptr, LLM_NORM_RMS, il);
-        cb(cur, "after_attn_norm", il);
+        cb(cur, use_adarms ? "after_adarms_norm" : "after_attn_norm", il);
 
         // self-attention
         {
@@ -109,17 +109,8 @@ llama_model_gemma::graph::graph(const llm_graph_params & params, const action_ex
             cb(Qcur, "Qcur_scaled", il);
 
             if (use_adarms) {
-                auto concat_prefix = [&](ggml_tensor * prefix, ggml_tensor * suffix) {
-                    GGML_ASSERT(prefix->ne[0] == suffix->ne[0] && prefix->ne[1] == suffix->ne[1] &&
-                                prefix->ne[2] + suffix->ne[2] == action_mask->ne[0] && prefix->ne[3] == 1);
-                    if (prefix->type != suffix->type) {
-                        prefix = ggml_cast(ctx0, ggml_cont(ctx0, prefix), suffix->type);
-                    }
-                    return ggml_concat(ctx0, prefix, suffix, 2);
-                };
-                auto * k = concat_prefix(action->layers[il].prefix_k, Kcur);
-                auto * v = concat_prefix(action->layers[il].prefix_v, Vcur);
-                cur = build_attn_mha(Qcur, k, v, nullptr, action_mask, nullptr, nullptr, nullptr, 0, 1.0f, il);
+                const auto & action_layer = action->layers[il];
+                cur = build_attn_with_prefix(Qcur, Kcur, Vcur, action_layer.prefix_k, action_layer.prefix_v, action_mask, il);
                 cur = ggml_mul(ctx0, build_lora_mm(layer.wo, cur, layer.wo_s), gate);
             } else {
                 cur = build_attn(inp_attn, layer.wo, nullptr, layer.wo_s,
@@ -131,7 +122,7 @@ llama_model_gemma::graph::graph(const llm_graph_params & params, const action_ex
             inpL = ggml_get_rows(ctx0, inpL, inp_out_ids);
         }
         ggml_tensor * sa_out = ggml_add(ctx0, cur, inpL);
-        cb(sa_out, "sa_out", il);
+        cb(sa_out, use_adarms ? "after_gated_residual" : "sa_out", il);
 
         cur = use_adarms ? adaptive_norm(sa_out, action->layers[il].ffn_norm, gate) :
             build_norm(sa_out, layer.ffn_norm, nullptr, LLM_NORM_RMS, il);
@@ -164,7 +155,17 @@ llama_model_gemma::graph::graph(const llm_graph_params & params, const action_ex
         ggml_tensor * unused_gate = nullptr;
         res->t_embd = adaptive_norm(inpL, action->output_norm, unused_gate);
         cb(res->t_embd, "action_hidden", -1);
-        ggml_build_forward_expand(gf, res->t_embd);
+        ggml_set_output(res->t_embd);
+
+        auto * proj = action->action_out_proj;
+        auto * bias = action->action_out_proj_bias;
+        GGML_ASSERT(proj && proj->ne[0] == res->t_embd->ne[0] && proj->ne[2] == 1 && proj->ne[3] == 1);
+        GGML_ASSERT(bias && bias->type == GGML_TYPE_F32 && bias->ne[0] == proj->ne[1] &&
+                    bias->ne[1] == 1 && bias->ne[2] == 1 && bias->ne[3] == 1);
+        action_output = ggml_add(ctx0, build_lora_mm(proj, res->t_embd), bias);
+        cb(action_output, "action_output", -1);
+        ggml_set_output(action_output);
+        ggml_build_forward_expand(gf, action_output);
         return;
     }
 

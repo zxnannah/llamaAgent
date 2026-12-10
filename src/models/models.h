@@ -934,8 +934,8 @@ struct llama_model_gemma : public llama_model_base {
         llama_layer weights;
         adarms_weights attn_norm;
         adarms_weights ffn_norm;
-        ggml_tensor * prefix_k;
-        ggml_tensor * prefix_v;
+        ggml_tensor * prefix_k; // Dense action-graph input, F16 or F32.
+        ggml_tensor * prefix_v; // Dense action-graph input, F16 or F32.
     };
 
     struct action_expert {
@@ -946,10 +946,14 @@ struct llama_model_gemma : public llama_model_base {
         ggml_tensor * mask;       // F32 [prefix_slots + suffix_tokens, suffix_tokens]
         std::vector<action_layer> layers;
         adarms_weights output_norm;
+        ggml_tensor * action_out_proj;      // [expert_width, action_dim]
+        ggml_tensor * action_out_proj_bias; // F32 [action_dim]
     };
 
     struct graph : public llm_graph_context {
         graph(const llm_graph_params & params, const action_expert * action = nullptr);
+
+        ggml_tensor * action_output = nullptr; // F32 [action_dim, action_horizon]
     };
 
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;

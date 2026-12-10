@@ -207,6 +207,11 @@ public:
     ggml_tensor * get_prefix_k(ggml_context * ctx, int32_t il, uint32_t n_prefix_slots, const slot_info & sinfo) const;
     ggml_tensor * get_prefix_v(ggml_context * ctx, int32_t il, uint32_t n_prefix_slots, const slot_info & sinfo) const;
 
+    // Copy a completed prefix into allocated, dense graph inputs of matching type and shape.
+    // The caller synchronizes prefix prefill and any previous use of the destination inputs first.
+    void copy_prefix_kv(ggml_context * view_ctx, int32_t il, uint32_t n_prefix_slots, const slot_info & sinfo,
+                        ggml_tensor * dst_k, ggml_tensor * dst_v) const;
+
     // get views of the current state of the cache
     ggml_tensor * get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
     ggml_tensor * get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
