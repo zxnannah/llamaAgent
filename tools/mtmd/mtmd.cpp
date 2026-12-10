@@ -1184,6 +1184,10 @@ struct mtmd_context {
                     // script.
                     image_preproc = std::make_unique<mtmd_image_preprocessor_fixed_size>(models.v.get());
                 } break;
+            case PROJECTOR_TYPE_PI05_VISION:
+                {
+                    image_preproc = std::make_unique<mtmd_image_preprocessor_fixed_size>(models.v.get());
+                } break;
             case PROJECTOR_TYPE_GEMMA3:
             case PROJECTOR_TYPE_GEMMA3NV:
                 {

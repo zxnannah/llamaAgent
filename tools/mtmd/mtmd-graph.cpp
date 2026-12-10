@@ -118,7 +118,7 @@ ggml_tensor * mtmd_graph::build_vit(
 
     if (learned_pos_embd) {
         inp = ggml_add(ctx0, inp, learned_pos_embd);
-        cb(inp, "pos_embed", -1);
+        cb(inp, proj_type == PROJECTOR_TYPE_PI05_VISION ? "after_posemb" : "pos_embed", -1);
     }
 
     // flatten batch; unflatten again in attention
@@ -329,6 +329,9 @@ ggml_tensor * mtmd_graph::build_vit(
     // post-layernorm
     if (model.post_ln_w && !opts.skip_post_ln) {
         inpL = build_norm(inpL, model.post_ln_w, model.post_ln_b, norm_t, eps, -1);
+        if (proj_type == PROJECTOR_TYPE_PI05_VISION) {
+            cb(inpL, "after_encoder_norm", -1);
+        }
     }
 
     // restore the batch dim
@@ -338,9 +341,24 @@ ggml_tensor * mtmd_graph::build_vit(
 }
 
 // build the input after conv2d (inp_raw --> patches)
-// returns tensor with shape [n_embd, n_patches]
+// returns tensor with shape [n_embd, n_patches, n_batch]
 ggml_tensor * mtmd_graph::build_inp() {
     ggml_tensor * inp_raw = build_inp_raw();
+    if (proj_type == PROJECTOR_TYPE_PI05_VISION) {
+        GGML_ASSERT(img.nx() == hparams.image_size && img.ny() == hparams.image_size);
+        const auto kernel = model.patch_embeddings_0;
+        // Keep the patch inputs in f32. The generic conv helper can lower im2col to f16.
+        auto * patches = ggml_im2col(ctx0, kernel, inp_raw, patch_size, patch_size, 0, 0, 1, 1, true, GGML_TYPE_F32);
+        const int64_t patch_width = patches->ne[0];
+        auto * weights = ggml_reshape_2d(ctx0, kernel, patch_width, n_embd);
+        patches = ggml_reshape_2d(ctx0, patches, patch_width, n_patches * n_batch);
+        auto * inp = build_mm(weights, patches);
+        inp = ggml_reshape_3d(ctx0, inp, n_embd, n_patches, n_batch);
+        inp = ggml_add(ctx0, inp, model.patch_bias);
+        cb(inp, "after_patch_embed", -1);
+        return inp;
+    }
+
     ggml_tensor * inp = ggml_conv_2d(ctx0, model.patch_embeddings_0, inp_raw, patch_size, patch_size, 0, 0, 1, 1);
     inp = ggml_reshape_3d(ctx0, inp, n_patches, n_embd, n_batch);
     inp = ggml_cont(ctx0, ggml_transpose(ctx0, inp));
@@ -752,6 +770,7 @@ std::unique_ptr<mtmd_graph> mtmd_get_graph_builder(mtmd_subcontext * ctx, const 
     std::unique_ptr<mtmd_graph> builder;
 
     switch (ctx->model.proj_type) {
+        case PROJECTOR_TYPE_PI05_VISION:
         case PROJECTOR_TYPE_GEMMA3:
         case PROJECTOR_TYPE_IDEFICS3:
         case PROJECTOR_TYPE_COHERE2V:

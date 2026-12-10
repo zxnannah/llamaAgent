@@ -616,6 +616,17 @@ struct mtmd_model_loader {
                         const int warmup_side = (int) std::sqrt((double) std::min(256, hparams.dsv4_max_n_token));
                         hparams.set_warmup_n_tokens(warmup_side * warmup_side);
                     } break;
+                case PROJECTOR_TYPE_PI05_VISION:
+                    {
+                        if (!is_vision || hparams.patch_size != 14 || hparams.image_size % 14 != 0 ||
+                            hparams.image_size < 14 || hparams.n_embd != 1152 || hparams.n_ff != 4304 ||
+                            hparams.n_layer != 27 || hparams.n_head != 16 || hparams.n_head_kv != 16 ||
+                            (hparams.n_embd_head != 0 && hparams.n_embd_head != 72)) {
+                            throw std::runtime_error("pi05_vision: expected a SigLIP So400m/14 vision encoder");
+                        }
+                        hparams.ffn_op = FFN_GELU;
+                        log_ffn_op = "gelu";
+                    } break;
                 case PROJECTOR_TYPE_GEMMA3:
                     {
                         // default value (used by all model sizes in gemma 3 family)
@@ -1648,6 +1659,22 @@ struct mtmd_model_loader {
 
         model.position_embeddings = get_tensor(mtmd_format(TN_POS_EMBD, prefix), false);
 
+        if (model.proj_type == PROJECTOR_TYPE_PI05_VISION) {
+            const int64_t side = hparams.image_size / hparams.patch_size;
+            const auto * pos = model.position_embeddings;
+            const auto * kernel = model.patch_embeddings_0;
+            const auto * bias = model.patch_bias;
+            if (!pos || pos->type != GGML_TYPE_F32 || pos->ne[0] != hparams.n_embd ||
+                pos->ne[1] != side * side || pos->ne[2] != 1 || pos->ne[3] != 1 ||
+                !kernel || kernel->type != GGML_TYPE_F32 || kernel->ne[0] != hparams.patch_size ||
+                kernel->ne[1] != hparams.patch_size || kernel->ne[2] != 3 || kernel->ne[3] != hparams.n_embd ||
+                !bias || bias->type != GGML_TYPE_F32 || bias->ne[0] != hparams.n_embd ||
+                bias->ne[1] != 1 || bias->ne[2] != 1 || bias->ne[3] != 1 ||
+                !model.post_ln_w || !model.post_ln_b || model.pre_ln_w || model.pre_ln_b) {
+                throw std::runtime_error("pi05_vision: invalid patch, learned position, or encoder norm tensors");
+            }
+        }
+
         // lfm3vl
         model.lfm3vl_embedding_norm_w = get_tensor(mtmd_format(TN_LFM3VL_EMBEDDING_NORM, prefix, "weight"), false);
 
@@ -2289,6 +2316,9 @@ struct mtmd_model_loader {
                     model.mm_patch_merger_w = get_tensor(mtmd_format(TN_MM_PATCH_MERGER, "weight"));
                     model.mm_patch_merger_b = get_tensor(mtmd_format(TN_MM_PATCH_MERGER, "bias"));
                 } break;
+            case PROJECTOR_TYPE_PI05_VISION:
+                // The connection stage owns the token-wise Dense head.
+                break;
             case PROJECTOR_TYPE_GEMMA3:
                 {
                     model.mm_input_proj_w = get_tensor(TN_MM_INP_PROJ);
@@ -4791,6 +4821,7 @@ int mtmd_model::n_output_tokens(const mtmd_image_f32 * img) const {
     projector_type proj = proj_type;
 
     switch (proj) {
+        case PROJECTOR_TYPE_PI05_VISION:
         case PROJECTOR_TYPE_MLP:
         case PROJECTOR_TYPE_MLP_NORM:
         case PROJECTOR_TYPE_JANUS_PRO:
@@ -5240,6 +5271,8 @@ int mtmd_model::n_mmproj_embd() const {
             return mm_1_w->ne[1];
         case PROJECTOR_TYPE_STEP3VL:
             return mm_model_proj->ne[1];
+        case PROJECTOR_TYPE_PI05_VISION:
+            return hparams.n_embd;
         case PROJECTOR_TYPE_GEMMA3:
         case PROJECTOR_TYPE_GEMMA3NV:
             return mm_input_proj_w->ne[0];
