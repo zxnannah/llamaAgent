@@ -100,6 +100,19 @@ struct llama_cross {
 
 struct llm_graph_params;
 
+// Inputs of one pi0.5 denoise graph. Upload after the caller allocates its graph buffers.
+struct llm_pi05_action_inputs {
+    ggml_tensor * noisy_actions = nullptr;
+    ggml_tensor * time_embedding = nullptr;
+    ggml_tensor * positions = nullptr;
+    ggml_tensor * mask = nullptr;
+    ggml_tensor * velocity = nullptr;
+
+    std::vector<uint8_t> prefix_valid;
+
+    void set(const float * actions, float denoise_time) const;
+};
+
 //
 // llm_graph_input
 //

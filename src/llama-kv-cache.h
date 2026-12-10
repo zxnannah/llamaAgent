@@ -203,6 +203,9 @@ public:
     // padded length of the longest cell list of the slices; 0 if kv_rows are not used (multiple streams)
     uint32_t get_n_kv_rows(const llama_ubatch & ubatch) const;
 
+    // Resolve a sequence's prefix stream and validate the physical slots and compact RoPE positions.
+    bool get_pi05_prefix_slots(llama_seq_id seq_id, const std::vector<uint8_t> & valid, slot_info & sinfo) const;
+
     // Read-only [head_dim, kv_heads, n_prefix_slots, 1] views of slots [0, n_prefix_slots) in one stream.
     ggml_tensor * get_prefix_k(ggml_context * ctx, int32_t il, uint32_t n_prefix_slots, const slot_info & sinfo) const;
     ggml_tensor * get_prefix_v(ggml_context * ctx, int32_t il, uint32_t n_prefix_slots, const slot_info & sinfo) const;

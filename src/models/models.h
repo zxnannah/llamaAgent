@@ -9,6 +9,7 @@
 #include <map>
 
 class llama_memory_hybrid_idx_context;
+class llama_kv_cache;
 
 // ref: https://github.com/ggml-org/llama.cpp/pull/28068
 static inline ggml_tensor * build_gdn_l2_norm(ggml_context * ctx, ggml_tensor * x, float eps) {
@@ -947,6 +948,25 @@ struct llama_model_gemma : public llama_model_base {
         std::vector<action_layer> layers;
         adarms_weights output_norm;
     };
+
+    struct action_projection {
+        ggml_tensor * weight; // [input_width, output_width]
+        ggml_tensor * bias;   // F32 [output_width]
+    };
+
+    struct action_connection_weights {
+        action_projection in;
+        action_projection time_in;
+        action_projection time_out;
+        action_projection out;
+    };
+
+    // One sequence per graph. The caller owns graph allocation, prefix cache and expert weights.
+    // The input handles retain the physical prefix mask used to build the graph.
+    std::unique_ptr<llm_graph_context> build_pi05_action_graph(
+            const llm_graph_params & params, const llama_kv_cache & cache, llama_seq_id seq_id,
+            const std::vector<uint8_t> & prefix_valid, const action_connection_weights & weights,
+            action_expert action, llm_pi05_action_inputs & inputs) const;
 
     struct graph : public llm_graph_context {
         graph(const llm_graph_params & params, const action_expert * action = nullptr);
