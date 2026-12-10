@@ -129,6 +129,27 @@ llama_model_gemma::graph::graph(const llm_graph_params & params) : llm_graph_con
     res->t_logits = cur;
 }
 
+static ggml_tensor * pi05_round(ggml_context * ctx, ggml_tensor * x, ggml_type embed_type) {
+    if (x->type == embed_type) {
+        return embed_type == GGML_TYPE_F32 ? x : ggml_cast(ctx, x, GGML_TYPE_F32);
+    }
+    return embed_type == GGML_TYPE_F32 ? ggml_cast(ctx, x, GGML_TYPE_F32) :
+           ggml_cast(ctx, ggml_cast(ctx, x, embed_type), GGML_TYPE_F32);
+}
+
+static ggml_tensor * pi05_attention(
+        ggml_context * ctx, ggml_tensor * q, ggml_tensor * k, ggml_tensor * v,
+        ggml_tensor * mask, ggml_type embed_type) {
+    auto * keys = ggml_permute(ctx, k, 0, 2, 1, 3);
+    auto * queries = ggml_permute(ctx, q, 0, 2, 1, 3);
+    auto * logits = ggml_mul_mat(ctx, keys, queries);
+    ggml_prec_set_acc(logits, GGML_PREC_F32);
+    auto * probs = pi05_round(ctx, ggml_soft_max_ext(ctx, logits, mask, 1.0f, 0.0f), embed_type);
+    auto * values = ggml_cont(ctx, ggml_permute(ctx, v, 1, 2, 0, 3));
+    auto * encoded = pi05_round(ctx, ggml_mul_mat(ctx, values, probs), embed_type);
+    return ggml_cont_2d(ctx, ggml_permute(ctx, encoded, 0, 2, 1, 3), q->ne[0] * q->ne[1], q->ne[2]);
+}
+
 llama_model_gemma::pi05_prefix_result llama_model_gemma::build_pi05_prefix(
         ggml_context * ctx, const std::vector<pi05_image_view> & views,
         ggml_tensor * prompt, ggml_tensor * prompt_valid, ggml_type embed_type) const {
@@ -250,14 +271,7 @@ llama_model_gemma::pi05_prefix_result llama_model_gemma::build_pi05_prefix(
         v = ggml_cont(ctx, v);
         result.kv.push_back({k, v});
 
-        ggml_tensor * keys = ggml_permute(ctx, k, 0, 2, 1, 3);
-        ggml_tensor * queries = ggml_permute(ctx, q, 0, 2, 1, 3);
-        ggml_tensor * logits = ggml_mul_mat(ctx, keys, queries);
-        ggml_prec_set_acc(logits, GGML_PREC_F32);
-        ggml_tensor * probs = round_activation(ggml_soft_max_ext(ctx, logits, mask, 1.0f, 0.0f));
-        ggml_tensor * values = ggml_cont(ctx, ggml_permute(ctx, v, 1, 2, 0, 3));
-        cur = round_activation(ggml_mul_mat(ctx, values, probs));
-        cur = ggml_cont_2d(ctx, ggml_permute(ctx, cur, 0, 2, 1, 3), head_dim * heads, tokens);
+        cur = pi05_attention(ctx, q, k, v, mask, embed_type);
         hidden = round_activation(ggml_add(ctx, hidden, project(layer.wo, cur)));
 
         cur = norm(hidden, layer.ffn_norm);
@@ -269,5 +283,93 @@ llama_model_gemma::pi05_prefix_result llama_model_gemma::build_pi05_prefix(
 
     result.hidden = norm(hidden, output_norm);
     return result;
+}
+
+ggml_tensor * llama_model_gemma::build_pi05_action(
+        ggml_context * ctx, const pi05_prefix_result & prefix,
+        ggml_tensor * tokens, ggml_tensor * time_cond,
+        const std::vector<pi05_action_layer> & expert_layers,
+        const pi05_adarms_weights & final_norm, ggml_type embed_type) const {
+    GGML_ASSERT(embed_type == GGML_TYPE_F32 || embed_type == GGML_TYPE_BF16);
+    GGML_ASSERT(tokens && ggml_is_matrix(tokens) && tokens->ne[0] > 0 && tokens->ne[1] > 0);
+    const int64_t width = tokens->ne[0];
+    const int64_t horizon = tokens->ne[1];
+    const int64_t head_dim = hparams.n_embd_head_k();
+    const int64_t heads = hparams.n_head();
+    const int64_t kv_heads = hparams.n_head_kv();
+    GGML_ASSERT(head_dim == hparams.n_embd_head_v());
+    GGML_ASSERT(time_cond && ggml_is_vector(time_cond) && time_cond->ne[0] == width);
+    GGML_ASSERT(prefix.valid && ggml_is_vector(prefix.valid) && prefix.valid->type == GGML_TYPE_F32);
+    GGML_ASSERT(prefix.kv.size() == expert_layers.size() && expert_layers.size() == hparams.n_layer());
+    const int64_t prefix_len = prefix.valid->ne[0];
+    GGML_ASSERT(prefix_len > 0);
+
+    const auto round = [&](ggml_tensor * x) {
+        return pi05_round(ctx, x, embed_type);
+    };
+    const auto project = [&](ggml_tensor * weight, ggml_tensor * x) {
+        GGML_ASSERT(weight && ggml_is_matrix(weight) && weight->ne[0] == x->ne[0]);
+        return round(ggml_mul_mat(ctx, weight, x));
+    };
+
+    auto * cond = round(time_cond);
+    const auto normalize = [&](ggml_tensor * x, const pi05_adarms_weights & weights) {
+        GGML_ASSERT(weights.weight && weights.weight->ne[1] == 3 * width);
+        GGML_ASSERT(weights.bias && ggml_is_vector(weights.bias) && weights.bias->ne[0] == 3 * width);
+        auto * modulation = round(ggml_add(ctx, project(weights.weight, cond), round(weights.bias)));
+        const size_t stride = ggml_row_size(modulation->type, width);
+        auto * scale = ggml_view_1d(ctx, modulation, width, 0);
+        auto * shift = ggml_view_1d(ctx, modulation, width, stride);
+        auto * gate  = ggml_view_1d(ctx, modulation, width, 2 * stride);
+        auto * multiplier = round(ggml_scale_bias(ctx, scale, 1.0f, 1.0f));
+        auto * normed = ggml_rms_norm(ctx, x, 1e-6f);
+        normed = round(ggml_add(ctx, ggml_mul(ctx, normed, multiplier), shift));
+        return std::make_pair(normed, gate);
+    };
+    const auto residual = [&](ggml_tensor * x, ggml_tensor * update, ggml_tensor * gate) {
+        return round(ggml_add(ctx, x, round(ggml_mul(ctx, update, gate))));
+    };
+
+    // A suffix position starts at the number of valid prefix tokens, whereas
+    // KV concatenation retains every physical prefix slot.
+    auto * offsets = ggml_arange(ctx, 0.0f, float(horizon), 1.0f);
+    auto * positions = ggml_cast(ctx, ggml_add(ctx, offsets, ggml_sum(ctx, prefix.valid)), GGML_TYPE_I32);
+    const auto rope = [&](ggml_tensor * x) {
+        return round(ggml_rope_ext(ctx, x, positions, nullptr, head_dim,
+                    GGML_ROPE_TYPE_NEOX, 0, 10000.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f));
+    };
+
+    // Every action query sees all valid prefix keys and the entire suffix.
+    constexpr float masked_logit = -2.3819763e38f;
+    auto * prefix_mask = ggml_scale_bias(ctx, prefix.valid, -masked_logit, masked_logit);
+    auto * key_mask = ggml_pad(ctx, prefix_mask, horizon, 0, 0, 0);
+    auto * mask = ggml_repeat_4d(ctx, key_mask, prefix_len + horizon, horizon, 1, 1);
+
+    auto * hidden = round(tokens);
+    for (size_t il = 0; il < expert_layers.size(); ++il) {
+        const auto & layer = expert_layers[il];
+        const auto & cache = prefix.kv[il];
+        for (auto * cached : {cache.k, cache.v}) {
+            GGML_ASSERT(cached && cached->type == GGML_TYPE_F32 && cached->ne[0] == head_dim &&
+                        cached->ne[1] == kv_heads && cached->ne[2] == prefix_len && cached->ne[3] == 1);
+        }
+        auto [cur, attn_gate] = normalize(hidden, layer.attn_norm);
+        auto * q = ggml_reshape_3d(ctx, project(layer.q, cur), head_dim, heads, horizon);
+        auto * k = ggml_reshape_3d(ctx, project(layer.k, cur), head_dim, kv_heads, horizon);
+        auto * v = ggml_reshape_3d(ctx, project(layer.v, cur), head_dim, kv_heads, horizon);
+        q = round(ggml_scale(ctx, rope(q), 1.0f / sqrtf(float(head_dim))));
+        k = ggml_concat(ctx, cache.k, rope(k), 2);
+        v = ggml_concat(ctx, cache.v, v, 2);
+        cur = pi05_attention(ctx, q, k, v, mask, embed_type);
+        hidden = residual(hidden, project(layer.out, cur), attn_gate);
+
+        auto [ffn_input, ffn_gate] = normalize(hidden, layer.ffn_norm);
+        auto * gate = round(ggml_gelu(ctx, project(layer.ffn_gate, ffn_input)));
+        auto * up = project(layer.ffn_up, ffn_input);
+        cur = round(ggml_mul(ctx, gate, up));
+        hidden = residual(hidden, project(layer.ffn_down, cur), ffn_gate);
+    }
+
+    return normalize(hidden, final_norm).first;
 }
 
