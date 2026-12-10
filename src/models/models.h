@@ -936,12 +936,29 @@ struct llama_model_gemma : public llama_model_base {
         ggml_tensor * out_proj_b = nullptr;
         uint32_t n_prefix_slots = 0;
 
-        // Graph-local F32 tensors assigned by build_action_graph.
-        // Fill the three inputs after graph allocation; mask uses additive logits.
+        // Graph-local F32 tensors assigned by build_action_graph. When
+        // in_proj is null, fill the embeddings, condition and additive
+        // attention mask after graph allocation.
         ggml_tensor * suffix_embeddings = nullptr;
         ggml_tensor * adarms_cond = nullptr;
         ggml_tensor * suffix_attn_mask = nullptr;
         ggml_tensor * action_output = nullptr;
+
+        // Provide these three biased linear projections to generate the
+        // suffix embeddings and adaRMS condition inside the graph.
+        ggml_tensor * in_proj = nullptr;
+        ggml_tensor * in_proj_b = nullptr;
+        ggml_tensor * time_mlp_in = nullptr;
+        ggml_tensor * time_mlp_in_b = nullptr;
+        ggml_tensor * time_mlp_out = nullptr;
+        ggml_tensor * time_mlp_out_b = nullptr;
+
+        // In projection mode, fill these inputs instead of the three
+        // derived tensors above. prefix_mask is in physical cache slot
+        // order, with 0 for valid prefix keys and -INFINITY for padding.
+        ggml_tensor * noisy_actions = nullptr;
+        ggml_tensor * denoise_time = nullptr;
+        ggml_tensor * prefix_mask = nullptr;
     };
 
     // Use the prefix cache's memory context for the current suffix ubatch.
