@@ -6,6 +6,7 @@
 #include "llama-impl.h"
 #include "llama-batch.h"
 #include "llama-io.h"
+#include "llama-kv-cache.h"
 #include "llama-memory.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
@@ -13,12 +14,14 @@
 #include "llama-ext.h"
 #include "llama-sampler.h"
 #include "llama.h"
+#include "models/models.h"
 
 #include <algorithm>
 #include <cinttypes>
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -1890,6 +1893,141 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     ret = GGML_STATUS_SUCCESS;
 
     return res;
+}
+
+int32_t llama_context::sample_pi05(const llama_batch_ext & prefix, int32_t num_steps, uint32_t seed,
+                                  const float * noise, float * actions, size_t n_actions) {
+    const auto * gemma = dynamic_cast<const llama_model_gemma *>(&model);
+    auto * kv = dynamic_cast<llama_kv_cache *>(memory.get());
+    const auto supported_kv_type = [](ggml_type type) {
+        return type == GGML_TYPE_F16 || type == GGML_TYPE_F32;
+    };
+    if (!gemma || !gemma->pi05_enabled || !gemma->pi05_weights.layers || !kv ||
+        cparams.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT || cparams.n_seq_max != 1 ||
+        cparams.training || cparams.ctx_other || !supported_kv_type(kv->type_k()) ||
+        !supported_kv_type(kv->type_v()) || kv->seq_pos_max(0) >= 0 ||
+        !actions || num_steps < 0 || prefix.tokens.empty() ||
+        prefix.tokens.size() > std::min(cparams.n_batch, cparams.n_ubatch) ||
+        (prefix.n_embd != 0 && prefix.n_embd != model.hparams.n_embd_inp())) {
+        return -1;
+    }
+
+    const uint32_t n_prefix = prefix.tokens.size();
+    const uint32_t horizon = gemma->pi05_action_horizon;
+    const size_t count = size_t(horizon) * gemma->pi05_action_dim;
+    if (n_prefix > kv->get_size() || horizon > kv->get_size() - n_prefix ||
+        horizon > std::min(cparams.n_batch, cparams.n_ubatch) || count != n_actions) {
+        return -1;
+    }
+
+    uint32_t n_prompt = 0;
+    for (uint32_t i = 0; i < n_prefix; ++i) {
+        const auto & token = prefix.tokens[i];
+        if (token.seq_ids.size() != 1 || token.seq_ids.count(0) != 1 ||
+            token.pos[0] != llama_pos(i) || token.has_state || token.embd_row >= 0 || token.state_row >= 0 ||
+            token.has_embd == (token.id != LLAMA_TOKEN_NULL) || (token.has_embd && n_prompt != 0)) {
+            return -1;
+        }
+        n_prompt += !token.has_embd;
+    }
+    if (n_prompt > gemma->pi05_max_token_len) {
+        return -1;
+    }
+
+    llama_batch_ext prefill(prefix);
+    for (auto & token : prefill.tokens) {
+        token.output = false;
+    }
+    prefill.tokens.back().output = true;
+
+    std::vector<float> x(count);
+    if (noise) {
+        std::copy_n(noise, count, x.begin());
+    } else {
+        std::mt19937 rng(seed);
+        std::normal_distribution<float> normal(0.0f, 1.0f);
+        for (auto & value : x) {
+            value = normal(rng);
+        }
+    }
+
+    synchronize();
+    kv->clear(false);
+    struct sampling_scope {
+        llama_context & ctx;
+        llama_kv_cache & kv;
+        bool causal;
+        ~sampling_scope() {
+            ctx.synchronize();
+            kv.clear(false);
+            ctx.set_causal_attn(causal);
+        }
+    } cleanup{*this, *kv, get_causal_attn()};
+    set_causal_attn(false);
+    if (decode(prefill) != 0) {
+        return -2;
+    }
+    synchronize();
+
+    // These placeholder IDs only reserve positions and KV slots. The action
+    // graph takes its embeddings from x_t through the learned input projection.
+    llama_batch_ext suffix(this);
+    for (uint32_t i = 0; i < horizon; ++i) {
+        const int32_t idx = suffix.add_token(0);
+        const llama_pos pos = n_prefix + i;
+        if (idx < 0 || !suffix.set_token_id(idx, 0) || !suffix.set_token_pos(idx, &pos)) {
+            return -2;
+        }
+    }
+    if (!balloc->init(suffix, model.vocab, false)) {
+        return -2;
+    }
+    auto mctx = kv->init_batch(*balloc, horizon, false);
+    if (!mctx || mctx->get_status() != LLAMA_MEMORY_STATUS_SUCCESS) {
+        return -2;
+    }
+    const auto * suffix_cache = static_cast<const llama_kv_cache_context *>(mctx.get());
+    if (!suffix_cache->has_dense_suffix(n_prefix, horizon) || !mctx->apply()) {
+        return -2;
+    }
+
+    const auto & ubatch = mctx->get_ubatch();
+    auto action = gemma->pi05_weights;
+    action.n_prefix_slots = n_prefix;
+    auto * res = get_gf_res_prev();
+    gf_res_prev_active = nullptr;
+    ggml_backend_sched_reset(sched.get());
+    res->reset();
+    ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+    auto * gf = gemma->build_action_graph(graph_params(res, ubatch, mctx.get(), LLM_GRAPH_TYPE_DEFAULT), action);
+    if (!gf || !ggml_backend_sched_alloc_graph(sched.get(), gf)) {
+        return -2;
+    }
+
+    res->set_inputs(&ubatch);
+    // Valid prefix tokens and all action tokens are visible to every suffix query.
+    const std::vector<float> mask(size_t(n_prefix + horizon) * horizon, 0.0f);
+    ggml_backend_tensor_set(action.suffix_attn_mask, mask.data(), 0, mask.size() * sizeof(float));
+
+    const int32_t steps = num_steps == 0 ? 10 : num_steps;
+    const float dt = -1.0f / steps;
+    float time = 1.0f;
+    std::vector<float> velocity(count);
+    for (int32_t step = 0; step < steps; ++step) {
+        ggml_backend_tensor_set(action.noisy_actions, x.data(), 0, count * sizeof(float));
+        ggml_backend_tensor_set(action.denoise_time, &time, 0, sizeof(time));
+        if (graph_compute(gf, horizon > 1) != GGML_STATUS_SUCCESS) {
+            return -2;
+        }
+        ggml_backend_sched_synchronize(sched.get());
+        ggml_backend_tensor_get(action.action_output, velocity.data(), 0, count * sizeof(float));
+        for (size_t i = 0; i < count; ++i) {
+            x[i] += dt * velocity[i];
+        }
+        time += dt;
+    }
+    std::copy(x.begin(), x.end(), actions);
+    return 0;
 }
 
 int llama_context::encode(const llama_batch_ext & batch_inp) {

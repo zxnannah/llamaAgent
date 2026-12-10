@@ -162,6 +162,8 @@ struct llama_context {
 
     int encode(const llama_batch_ext & batch_inp);
     int decode(const llama_batch_ext & batch_inp);
+    int32_t sample_pi05(const llama_batch_ext & prefix, int32_t num_steps, uint32_t seed,
+                        const float * noise, float * actions, size_t n_actions);
 
     // compat version
     int encode(const llama_batch & batch_inp);
