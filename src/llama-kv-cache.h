@@ -203,6 +203,10 @@ public:
     // padded length of the longest cell list of the slices; 0 if kv_rows are not used (multiple streams)
     uint32_t get_n_kv_rows(const llama_ubatch & ubatch) const;
 
+    // Read-only [head_dim, kv_heads, n_prefix_slots, 1] views of slots [0, n_prefix_slots) in one stream.
+    ggml_tensor * get_prefix_k(ggml_context * ctx, int32_t il, uint32_t n_prefix_slots, const slot_info & sinfo) const;
+    ggml_tensor * get_prefix_v(ggml_context * ctx, int32_t il, uint32_t n_prefix_slots, const slot_info & sinfo) const;
+
     // get views of the current state of the cache
     ggml_tensor * get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
     ggml_tensor * get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
