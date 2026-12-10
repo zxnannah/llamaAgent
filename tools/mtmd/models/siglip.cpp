@@ -21,6 +21,22 @@ ggml_cgraph * mtmd_graph_siglip::build() {
         return gf;
     }
 
+    if (proj_type == PROJECTOR_TYPE_PI05_IDENTITY) {
+        cb(cur, "vision_patch_tokens", -1);
+        auto * w = model.mm_input_proj_w;
+        auto * b = model.mm_input_proj_b;
+        if (w->type != GGML_TYPE_F32) {
+            w = ggml_cast(ctx0, w, GGML_TYPE_F32);
+        }
+        if (b->type != GGML_TYPE_F32) {
+            b = ggml_cast(ctx0, b, GGML_TYPE_F32);
+        }
+        cur = ggml_add(ctx0, build_mm(w, cur), b);
+        cb(cur, "after_linear_head", -1);
+        ggml_build_forward_expand(gf, cur);
+        return gf;
+    }
+
     if (proj_type == PROJECTOR_TYPE_GEMMA3) {
         const int batch_size = 1;
         GGML_ASSERT(n_patches_x == n_patches_y);

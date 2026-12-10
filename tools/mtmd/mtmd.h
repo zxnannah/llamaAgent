@@ -151,6 +151,9 @@ MTMD_API void mtmd_free(mtmd_context * ctx);
 // if chunk is nullptr, we assume the default case where chunk is an image chunk
 MTMD_API bool mtmd_decode_use_non_causal(const mtmd_context * ctx, const mtmd_input_chunk * chunk);
 
+// Whether image and text chunks must be decoded together in one non-causal prefix.
+MTMD_API bool mtmd_decode_requires_joint_prefix(const mtmd_context * ctx);
+
 // whether the current model use M-RoPE for llama_decode
 MTMD_API bool mtmd_decode_use_mrope(const mtmd_context * ctx);
 

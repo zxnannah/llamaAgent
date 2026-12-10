@@ -1184,6 +1184,7 @@ struct mtmd_context {
                     // script.
                     image_preproc = std::make_unique<mtmd_image_preprocessor_fixed_size>(models.v.get());
                 } break;
+            case PROJECTOR_TYPE_PI05_IDENTITY:
             case PROJECTOR_TYPE_PI05_VISION:
                 {
                     image_preproc = std::make_unique<mtmd_image_preprocessor_fixed_size>(models.v.get());
@@ -4670,6 +4671,10 @@ float * mtmd_batch_get_output_embd(mtmd_batch * batch, const mtmd_input_chunk * 
     return nullptr; // not found
 }
 
+bool mtmd_decode_requires_joint_prefix(const mtmd_context * ctx) {
+    return ctx->proj_type_v() == PROJECTOR_TYPE_PI05_IDENTITY;
+}
+
 bool mtmd_decode_use_non_causal(const mtmd_context * ctx, const mtmd_input_chunk * chunk) {
     auto proj_type = ctx->proj_type_v();
     if (chunk && chunk->type == MTMD_INPUT_CHUNK_TYPE_AUDIO) {
@@ -4683,6 +4688,7 @@ bool mtmd_decode_use_non_causal(const mtmd_context * ctx, const mtmd_input_chunk
                 const int n_embd = ctx->ctx_v->model.n_mmproj_embd();
                 return n_embd != 1536 && n_embd != 2560;
             }
+        case PROJECTOR_TYPE_PI05_IDENTITY:
         case PROJECTOR_TYPE_GEMMA4UV:
         case PROJECTOR_TYPE_GEMMA3:
         case PROJECTOR_TYPE_SENSENOVA_U1:

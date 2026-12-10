@@ -2915,7 +2915,8 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
         cur = ggml_scale(ctx0, cur, hparams.f_embedding_scale);
     }
 
-    // scale the token rows only, applied after the select so that the graph is the same for any batch contents
+    // Apply tok_scale after selection so that mixed Gemma batches scale text rows only.
+    // Precomputed image rows (including the pi05_identity head output) use a factor of 1.
     inp->scale_tok = tok_scale*(scale_tok_only ? hparams.f_embedding_scale : 1.0f);
     if (inp->scale_tok != 1.0f) {
         inp->scale_rows = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1, ubatch.n_tokens);
