@@ -118,7 +118,8 @@ ggml_tensor * mtmd_graph::build_vit(
 
     if (learned_pos_embd) {
         inp = ggml_add(ctx0, inp, learned_pos_embd);
-        cb(inp, proj_type == PROJECTOR_TYPE_PI05_VISION ? "after_posemb" : "pos_embed", -1);
+        const bool pi05 = proj_type == PROJECTOR_TYPE_PI05_VISION || proj_type == PROJECTOR_TYPE_PI05_IDENTITY;
+        cb(inp, pi05 ? "after_posemb" : "pos_embed", -1);
     }
 
     // flatten batch; unflatten again in attention
@@ -329,7 +330,7 @@ ggml_tensor * mtmd_graph::build_vit(
     // post-layernorm
     if (model.post_ln_w && !opts.skip_post_ln) {
         inpL = build_norm(inpL, model.post_ln_w, model.post_ln_b, norm_t, eps, -1);
-        if (proj_type == PROJECTOR_TYPE_PI05_VISION) {
+        if (proj_type == PROJECTOR_TYPE_PI05_VISION || proj_type == PROJECTOR_TYPE_PI05_IDENTITY) {
             cb(inpL, "after_encoder_norm", -1);
         }
     }
@@ -344,7 +345,7 @@ ggml_tensor * mtmd_graph::build_vit(
 // returns tensor with shape [n_embd, n_patches, n_batch]
 ggml_tensor * mtmd_graph::build_inp() {
     ggml_tensor * inp_raw = build_inp_raw();
-    if (proj_type == PROJECTOR_TYPE_PI05_VISION) {
+    if (proj_type == PROJECTOR_TYPE_PI05_VISION || proj_type == PROJECTOR_TYPE_PI05_IDENTITY) {
         GGML_ASSERT(img.nx() == hparams.image_size && img.ny() == hparams.image_size);
         const auto kernel = model.patch_embeddings_0;
         // Keep the patch inputs in f32. The generic conv helper can lower im2col to f16.
@@ -770,6 +771,7 @@ std::unique_ptr<mtmd_graph> mtmd_get_graph_builder(mtmd_subcontext * ctx, const 
     std::unique_ptr<mtmd_graph> builder;
 
     switch (ctx->model.proj_type) {
+        case PROJECTOR_TYPE_PI05_IDENTITY:
         case PROJECTOR_TYPE_PI05_VISION:
         case PROJECTOR_TYPE_GEMMA3:
         case PROJECTOR_TYPE_IDEFICS3:

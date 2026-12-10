@@ -260,6 +260,80 @@ int32_t mtmd_helper_eval_chunk_single(mtmd_context * ctx,
     return 0;
 }
 
+static int32_t eval_joint_prefix(mtmd_context * ctx, llama_context * lctx, const mtmd_input_chunks * chunks,
+                                 llama_pos n_past, llama_seq_id seq_id, int32_t n_batch, bool logits_last,
+                                 llama_pos * new_n_past) {
+    const size_t n_chunks = mtmd_input_chunks_size(chunks);
+    const size_t capacity = std::min({llama_n_batch(lctx), llama_n_ubatch(lctx), uint32_t(std::max(n_batch, 0))});
+    size_t n_tokens = 0;
+    for (size_t i = 0; i < n_chunks; ++i) {
+        const auto * chunk = mtmd_input_chunks_get(chunks, i);
+        const auto type = mtmd_input_chunk_get_type(chunk);
+        if (type != MTMD_INPUT_CHUNK_TYPE_IMAGE && type != MTMD_INPUT_CHUNK_TYPE_TEXT) {
+            LOG_ERR("joint prefix accepts image and text chunks only\n");
+            return -1;
+        }
+        const size_t count = mtmd_input_chunk_get_n_tokens(chunk);
+        if (count > capacity - n_tokens) {
+            LOG_ERR("joint prefix must fit in one decode microbatch\n");
+            return -1;
+        }
+        n_tokens += count;
+    }
+    if (n_tokens == 0) {
+        *new_n_past = n_past;
+        return 0;
+    }
+
+    llama_batch_ext_ptr batch(llama_batch_ext_init(lctx));
+    const size_t width = llama_model_n_embd_inp(llama_get_model(lctx));
+    llama_pos pos = n_past;
+    int32_t last_idx = -1;
+    for (size_t i = 0; i < n_chunks; ++i) {
+        const auto * chunk = mtmd_input_chunks_get(chunks, i);
+        const bool is_text = mtmd_input_chunk_get_type(chunk) == MTMD_INPUT_CHUNK_TYPE_TEXT;
+        size_t count = mtmd_input_chunk_get_n_tokens(chunk);
+        if (count == 0) {
+            continue;
+        }
+
+        const llama_token * tokens = nullptr;
+        const float * rows = nullptr;
+        if (is_text) {
+            tokens = mtmd_input_chunk_get_tokens_text(chunk, &count);
+        } else {
+            const int32_t ret = mtmd_encode_chunk(ctx, chunk);
+            if (ret != 0) {
+                return ret;
+            }
+            rows = mtmd_get_output_embd(ctx);
+        }
+
+        for (size_t j = 0; j < count; ++j) {
+            // add_embd copies the row before the next image reuses the mtmd output buffer.
+            last_idx = is_text ? llama_batch_ext_add_token(batch.get(), seq_id, tokens[j])
+                               : llama_batch_ext_add_embd(batch.get(), seq_id, {rows + j * width, 1, width});
+            if (last_idx < 0 || !llama_batch_ext_set_pos(batch.get(), last_idx, &pos)) {
+                return -1;
+            }
+            ++pos;
+        }
+    }
+
+    if (logits_last && !llama_batch_ext_set_output_logits(batch.get(), last_idx, true)) {
+        return -1;
+    }
+    const bool was_causal = llama_get_causal_attn(lctx);
+    llama_set_causal_attn(lctx, false);
+    GGML_ASSERT(!llama_get_causal_attn(lctx));
+    const int32_t ret = llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+    llama_set_causal_attn(lctx, was_causal);
+    if (ret == 0) {
+        *new_n_past = pos;
+    }
+    return ret;
+}
+
 int32_t mtmd_helper_eval_chunks(mtmd_context * ctx,
                                 struct llama_context * lctx,
                                 const mtmd_input_chunks * chunks,
@@ -272,6 +346,10 @@ int32_t mtmd_helper_eval_chunks(mtmd_context * ctx,
     if (n_chunks == 0) {
         LOG_WRN("no chunks to eval\n");
         return 0;
+    }
+
+    if (mtmd_decode_requires_joint_prefix(ctx)) {
+        return eval_joint_prefix(ctx, lctx, chunks, n_past, seq_id, n_batch, logits_last, new_n_past);
     }
 
     for (size_t i = 0; i < n_chunks; i++) {

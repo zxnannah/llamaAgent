@@ -616,6 +616,7 @@ struct mtmd_model_loader {
                         const int warmup_side = (int) std::sqrt((double) std::min(256, hparams.dsv4_max_n_token));
                         hparams.set_warmup_n_tokens(warmup_side * warmup_side);
                     } break;
+                case PROJECTOR_TYPE_PI05_IDENTITY:
                 case PROJECTOR_TYPE_PI05_VISION:
                     {
                         if (!is_vision || hparams.patch_size != 14 || hparams.image_size % 14 != 0 ||
@@ -1659,7 +1660,7 @@ struct mtmd_model_loader {
 
         model.position_embeddings = get_tensor(mtmd_format(TN_POS_EMBD, prefix), false);
 
-        if (model.proj_type == PROJECTOR_TYPE_PI05_VISION) {
+        if (model.proj_type == PROJECTOR_TYPE_PI05_VISION || model.proj_type == PROJECTOR_TYPE_PI05_IDENTITY) {
             const int64_t side = hparams.image_size / hparams.patch_size;
             const auto * pos = model.position_embeddings;
             const auto * kernel = model.patch_embeddings_0;
@@ -2317,8 +2318,20 @@ struct mtmd_model_loader {
                     model.mm_patch_merger_b = get_tensor(mtmd_format(TN_MM_PATCH_MERGER, "bias"));
                 } break;
             case PROJECTOR_TYPE_PI05_VISION:
-                // The connection stage owns the token-wise Dense head.
                 break;
+            case PROJECTOR_TYPE_PI05_IDENTITY:
+                {
+                    auto * w = model.mm_input_proj_w = get_tensor(TN_MM_INP_PROJ);
+                    auto * b = model.mm_input_proj_b = get_tensor(TN_MM_INP_PROJ_B);
+                    const auto head_type_supported = [](ggml_type type) {
+                        return type == GGML_TYPE_F32 || type == GGML_TYPE_F16 || type == GGML_TYPE_BF16;
+                    };
+                    if (!head_type_supported(w->type) || !head_type_supported(b->type) ||
+                        w->ne[0] != hparams.n_embd || w->ne[1] <= 0 || w->ne[2] != 1 || w->ne[3] != 1 ||
+                        b->ne[0] != w->ne[1] || b->ne[1] != 1 || b->ne[2] != 1 || b->ne[3] != 1) {
+                        throw std::runtime_error("pi05_identity: invalid Dense head weight or bias");
+                    }
+                } break;
             case PROJECTOR_TYPE_GEMMA3:
                 {
                     model.mm_input_proj_w = get_tensor(TN_MM_INP_PROJ);
@@ -4821,6 +4834,7 @@ int mtmd_model::n_output_tokens(const mtmd_image_f32 * img) const {
     projector_type proj = proj_type;
 
     switch (proj) {
+        case PROJECTOR_TYPE_PI05_IDENTITY:
         case PROJECTOR_TYPE_PI05_VISION:
         case PROJECTOR_TYPE_MLP:
         case PROJECTOR_TYPE_MLP_NORM:
@@ -5273,6 +5287,8 @@ int mtmd_model::n_mmproj_embd() const {
             return mm_model_proj->ne[1];
         case PROJECTOR_TYPE_PI05_VISION:
             return hparams.n_embd;
+        case PROJECTOR_TYPE_PI05_IDENTITY:
+            return mm_input_proj_w->ne[1];
         case PROJECTOR_TYPE_GEMMA3:
         case PROJECTOR_TYPE_GEMMA3NV:
             return mm_input_proj_w->ne[0];
