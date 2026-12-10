@@ -57,13 +57,52 @@ llama_model_gemma::graph::graph(const llm_graph_params & params, pi05_action * a
         GGML_ASSERT(n_tokens > 0 && ubatch.n_seqs_unq == 1);
         GGML_ASSERT(hparams.f_norm_rms_eps == 1e-6f);
         const int64_t width = action->out_proj->ne[0];
-        action->suffix_embeddings = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, width, n_tokens);
-        action->adarms_cond = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, width);
-        action->suffix_attn_mask = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32,
-                int64_t(action->n_prefix_slots) + n_tokens, n_tokens);
-        ggml_set_input(action->suffix_embeddings);
-        ggml_set_input(action->adarms_cond);
-        ggml_set_input(action->suffix_attn_mask);
+        if (action->in_proj) {
+            const int64_t action_dim = action->in_proj->ne[0];
+            GGML_ASSERT(width > 0 && width % 2 == 0 && action->n_prefix_slots > 0);
+            GGML_ASSERT(action->out_proj->ne[1] == action_dim);
+            const auto linear = [&](ggml_tensor * x, ggml_tensor * weight, ggml_tensor * bias) {
+                GGML_ASSERT(weight && bias && weight->ne[0] == x->ne[0] &&
+                            weight->ne[1] == width && bias->ne[0] == width);
+                return ggml_add(ctx0, build_lora_mm(weight, x), bias);
+            };
+
+            action->noisy_actions = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, action_dim, n_tokens);
+            action->denoise_time = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, 1);
+            action->prefix_mask = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, action->n_prefix_slots);
+            ggml_set_input(action->noisy_actions);
+            ggml_set_input(action->denoise_time);
+            ggml_set_input(action->prefix_mask);
+
+            action->suffix_embeddings = linear(action->noisy_actions, action->in_proj, action->in_proj_b);
+            const int64_t half = width / 2;
+            auto * indices = ggml_arange(ctx0, 0.0f, float(half), 1.0f);
+            auto * inv_period = ggml_exp(ctx0, ggml_scale(ctx0, indices,
+                    -logf(4.0f / 0.004f) / float(half > 1 ? half - 1 : 1)));
+            auto * angles = ggml_scale(ctx0, ggml_mul(ctx0, inv_period, action->denoise_time),
+                    6.283185307179586f / 0.004f);
+            auto * time = ggml_concat(ctx0, ggml_sin(ctx0, angles), ggml_cos(ctx0, angles), 0);
+            time = ggml_silu(ctx0, linear(time, action->time_mlp_in, action->time_mlp_in_b));
+            time = ggml_silu(ctx0, linear(time, action->time_mlp_out, action->time_mlp_out_b));
+            action->adarms_cond = time;
+            cb(action->adarms_cond, "after_time_mlp", -1);
+
+            // All action tokens share one attention block. Only the
+            // validity of the prefix keys varies across the key axis.
+            auto * prefix = ggml_repeat_4d(ctx0, action->prefix_mask, action->n_prefix_slots, n_tokens, 1, 1);
+            action->suffix_attn_mask = ggml_pad(ctx0, prefix, n_tokens, 0, 0, 0);
+        } else {
+            action->noisy_actions = nullptr;
+            action->denoise_time = nullptr;
+            action->prefix_mask = nullptr;
+            action->suffix_embeddings = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, width, n_tokens);
+            action->adarms_cond = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, width);
+            action->suffix_attn_mask = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32,
+                    int64_t(action->n_prefix_slots) + n_tokens, n_tokens);
+            ggml_set_input(action->suffix_embeddings);
+            ggml_set_input(action->adarms_cond);
+            ggml_set_input(action->suffix_attn_mask);
+        }
         inpL = action->suffix_embeddings;
         cb(inpL, "after_action_in_proj", -1);
     } else {
@@ -128,6 +167,7 @@ llama_model_gemma::graph::graph(const llm_graph_params & params, pi05_action * a
             inpL = ggml_get_rows(ctx0, inpL, inp_out_ids);
         }
         if (action) {
+            cb(cur, "after_suffix_attn", il);
             cur = ggml_mul(ctx0, cur, gate);
         }
         ggml_tensor * sa_out = ggml_add(ctx0, cur, inpL);
