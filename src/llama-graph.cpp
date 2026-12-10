@@ -3481,7 +3481,8 @@ ggml_tensor * llm_graph_context::build_attn(
         ggml_tensor * sinks,
         ggml_tensor * v_mla, // TODO: remove
             float     kq_scale,
-            int       il) const {
+            int       il,
+            bool      trace_kv_write) const {
     GGML_ASSERT(v_mla == nullptr);
 
     if (inp->self_k_rot[il]) {
@@ -3518,8 +3519,14 @@ ggml_tensor * llm_graph_context::build_attn(
             const auto & k_idxs = inp->get_k_idxs();
             const auto & v_idxs = inp->get_v_idxs();
 
-            ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il));
-            ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
+            auto * k_write = mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il);
+            auto * v_write = mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il);
+            if (trace_kv_write) {
+                cb(k_write, "after_attn_kv_write_k", il);
+                cb(v_write, "after_attn_kv_write_v", il);
+            }
+            ggml_build_forward_expand(gf, k_write);
+            ggml_build_forward_expand(gf, v_write);
         }
 
         k = mctx_cur->get_k(ctx0, il);
