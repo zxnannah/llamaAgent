@@ -203,7 +203,9 @@ public:
     // padded length of the longest cell list of the slices; 0 if kv_rows are not used (multiple streams)
     uint32_t get_n_kv_rows(const llama_ubatch & ubatch) const;
 
-    // get views of the current state of the cache
+    // Borrowed per-layer cache views. The slot axis may include padding or unused cells.
+    // K and non-transposed V: [head_dim, kv_heads, slots, streams].
+    // Transposed V: [slots, kv_heads, head_dim, streams].
     ggml_tensor * get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
     ggml_tensor * get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
 
