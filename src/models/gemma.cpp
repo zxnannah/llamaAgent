@@ -38,37 +38,75 @@ std::unique_ptr<llm_graph_context> llama_model_gemma::build_arch_graph(const llm
     return std::make_unique<graph>(params);
 }
 
-llama_model_gemma::graph::graph(const llm_graph_params & params) : llm_graph_context(params) {
+ggml_cgraph * llama_model_gemma::build_action_graph(const llm_graph_params & params, pi05_action & action) const {
+    GGML_ASSERT(params.model == this);
+    graph decoder(params, &action);
+    return params.res->get_gf();
+}
+
+llama_model_gemma::graph::graph(const llm_graph_params & params, pi05_action * action) : llm_graph_context(params) {
     const int64_t n_embd_head = hparams.n_embd_head_v();
 
     ggml_tensor * cur;
     ggml_tensor * inpL;
 
     // Prefix prefill uses a single non-causal batch of image rows and text IDs.
-    const bool prefix_prefill = !cparams.causal_attn;
-    const float embd_scale = sqrtf(n_embd);
-    inpL = build_inp_embd(model.tok_embd, embd_scale, prefix_prefill ? 1.0f : embd_scale);
-    cb(inpL, "inp_scaled", -1);
+    const bool prefix_prefill = !action && !cparams.causal_attn;
+    if (action) {
+        GGML_ASSERT(action->layers && action->n_layers == size_t(n_layer) && action->out_proj);
+        GGML_ASSERT(n_tokens > 0 && ubatch.n_seqs_unq == 1);
+        GGML_ASSERT(hparams.f_norm_rms_eps == 1e-6f);
+        const int64_t width = action->out_proj->ne[0];
+        action->suffix_embeddings = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, width, n_tokens);
+        action->adarms_cond = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, width);
+        action->suffix_attn_mask = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32,
+                int64_t(action->n_prefix_slots) + n_tokens, n_tokens);
+        ggml_set_input(action->suffix_embeddings);
+        ggml_set_input(action->adarms_cond);
+        ggml_set_input(action->suffix_attn_mask);
+        inpL = action->suffix_embeddings;
+        cb(inpL, "after_action_in_proj", -1);
+    } else {
+        const float embd_scale = sqrtf(n_embd);
+        inpL = build_inp_embd(model.tok_embd, embd_scale, prefix_prefill ? 1.0f : embd_scale);
+        cb(inpL, "inp_scaled", -1);
+    }
 
-    // inp_pos - contains the positions
     ggml_tensor * inp_pos = build_inp_pos();
-
-    auto * inp_attn = build_attn_inp_kv();
+    auto * inp_attn = action ? build_attn_inp_kv(action->suffix_attn_mask, action->n_prefix_slots) : build_attn_inp_kv();
     inp_attn->trace_prefix_kv = prefix_prefill;
 
-    ggml_tensor * inp_out_ids = build_inp_out_ids();
+    ggml_tensor * inp_out_ids = action ? nullptr : build_inp_out_ids();
+
+    auto adaptive_norm = [&](ggml_tensor * x, ggml_tensor * weight, ggml_tensor * bias,
+                             ggml_tensor ** gate, int il) {
+        const int64_t width = x->ne[0];
+        GGML_ASSERT(weight && bias && weight->ne[0] == width && weight->ne[1] == 3 * width &&
+                    bias->ne[0] == 3 * width);
+        auto * modulation = ggml_add(ctx0, build_lora_mm(weight, action->adarms_cond), bias);
+        const size_t stride = ggml_row_size(modulation->type, width);
+        auto * scale = ggml_view_1d(ctx0, modulation, width, 0);
+        auto * shift = ggml_view_1d(ctx0, modulation, width, stride);
+        if (gate) {
+            *gate = ggml_view_1d(ctx0, modulation, width, 2 * stride);
+        }
+        auto * norm = build_norm(x, nullptr, nullptr, LLM_NORM_RMS, il);
+        norm = ggml_add(ctx0, ggml_mul(ctx0, norm, ggml_scale_bias(ctx0, scale, 1.0f, 1.0f)), shift);
+        cb(norm, "after_adarms_norm", il);
+        return norm;
+    };
 
     for (int il = 0; il < n_layer; ++il) {
-        // norm
-        cur = build_norm(inpL,
-                model.layers[il].attn_norm, NULL,
-                LLM_NORM_RMS, il);
+        const auto & layer = action ? action->layers[il] : model.layers[il];
+        ggml_tensor * gate = nullptr;
+        cur = action ? adaptive_norm(inpL, layer.attn_norm, layer.attn_norm_b, &gate, il) :
+                       build_norm(inpL, layer.attn_norm, nullptr, LLM_NORM_RMS, il);
         cb(cur, "attn_norm", il);
 
         // self-attention
         {
             // compute Q and K and RoPE them
-            auto [Qcur, Kcur, Vcur] = build_qkv(model.layers[il], cur,
+            auto [Qcur, Kcur, Vcur] = build_qkv(layer, cur,
                     n_embd_head, n_head, n_head_kv, il);
 
             Qcur = build_rope(Qcur, inp_pos, il);
@@ -82,40 +120,62 @@ llama_model_gemma::graph::graph(const llm_graph_params & params) : llm_graph_con
             cb(Qcur, "Qcur_scaled", il);
 
             cur = build_attn(inp_attn,
-                    model.layers[il].wo, NULL, model.layers[il].wo_s,
+                    layer.wo, nullptr, layer.wo_s,
                     Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, 1.0f, il);
         }
         if (il == n_layer - 1 && inp_out_ids) {
             cur  = ggml_get_rows(ctx0,  cur, inp_out_ids);
             inpL = ggml_get_rows(ctx0, inpL, inp_out_ids);
         }
+        if (action) {
+            cur = ggml_mul(ctx0, cur, gate);
+        }
         ggml_tensor * sa_out = ggml_add(ctx0, cur, inpL);
         cb(sa_out, "sa_out", il);
 
-        cur = build_norm(sa_out,
-                model.layers[il].ffn_norm, NULL,
-                LLM_NORM_RMS, il);
+        cur = action ? adaptive_norm(sa_out, layer.ffn_norm, layer.ffn_norm_b, &gate, il) :
+                       build_norm(sa_out, layer.ffn_norm, nullptr, LLM_NORM_RMS, il);
         cb(cur, "ffn_norm", il);
 
         // feed-forward network
         {
             cur = build_ffn(cur,
-                    model.layers[il].ffn_up,   NULL, NULL,
-                    model.layers[il].ffn_gate, NULL, NULL,
-                    model.layers[il].ffn_down, NULL, NULL,
+                    layer.ffn_up,   NULL, NULL,
+                    layer.ffn_gate, NULL, NULL,
+                    layer.ffn_down, NULL, NULL,
                     NULL,
                     LLM_FFN_GELU, LLM_FFN_PAR, il);
             cb(cur, "ffn_out", il);
         }
+        if (action) {
+            cur = ggml_mul(ctx0, cur, gate);
+        }
         cur = ggml_add(ctx0, cur, sa_out);
 
-        cur = build_cvec(cur, il);
+        if (action) {
+            cb(cur, "after_gated_residual", il);
+        } else {
+            cur = build_cvec(cur, il);
+        }
         cb(cur, "l_out", il);
 
         // input for next layer
         inpL = cur;
     }
     cur = inpL;
+
+    if (action) {
+        // Gemma returns only the normalized tensor from its final RMSNorm.
+        cur = adaptive_norm(cur, action->final_norm, action->final_norm_b, nullptr, -1);
+        cur = build_lora_mm(action->out_proj, cur);
+        GGML_ASSERT(action->out_proj_b);
+        cur = ggml_add(ctx0, cur, action->out_proj_b);
+        action->action_output = ggml_cast(ctx0, cur, GGML_TYPE_F32);
+        cb(action->action_output, "action_output", -1);
+        ggml_set_output(action->action_output);
+        ggml_build_forward_expand(gf, action->action_output);
+        return;
+    }
 
     cur = build_norm(cur,
             model.output_norm, NULL,

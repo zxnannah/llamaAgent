@@ -720,6 +720,9 @@ void llm_graph_input_attn_kv::set_input(const llama_ubatch * ubatch) {
 }
 
 bool llm_graph_input_attn_kv::can_reuse(const llm_graph_params & params) {
+    if (dense_suffix_mask) {
+        return false;
+    }
     const auto * mctx = static_cast<const llama_kv_cache_context *>(params.mctx);
 
     this->mctx = mctx;
@@ -3407,9 +3410,11 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
      const llama_ubatch & ubatch,
     const llama_hparams & hparams,
     const llama_cparams & cparams,
-    const llama_kv_cache_context * mctx_cur) {
+    const llama_kv_cache_context * mctx_cur,
+             ggml_tensor * dense_suffix_mask = nullptr) {
 
     auto inp = std::make_unique<llm_graph_input_attn_kv>(hparams, cparams, mctx_cur);
+    inp->dense_suffix_mask = dense_suffix_mask;
 
     {
         GGML_ASSERT(hparams.swa_type == LLAMA_SWA_TYPE_NONE && "Use llama_kv_cache_iswa for SWA");
@@ -3417,7 +3422,9 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
         inp->self_k_idxs = mctx_cur->build_input_k_idxs(ctx0, ubatch);
         inp->self_v_idxs = mctx_cur->build_input_v_idxs(ctx0, ubatch);
 
-        inp->self_attn_mask = build_attn_inp_attn_mask(ctx0, mctx_cur, ubatch, cparams);
+        if (!dense_suffix_mask) {
+            inp->self_attn_mask = build_attn_inp_attn_mask(ctx0, mctx_cur, ubatch, cparams);
+        }
     }
 
     inp->self_k_rot = mctx_cur->get_k_rot();
@@ -3426,10 +3433,23 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
     return inp;
 }
 
-llm_graph_input_attn_kv * llm_graph_context::build_attn_inp_kv() const {
+llm_graph_input_attn_kv * llm_graph_context::build_attn_inp_kv(
+        ggml_tensor * dense_suffix_mask, uint32_t n_prefix) const {
     const auto * mctx_cur = static_cast<const llama_kv_cache_context *>(mctx);
 
-    auto inp = build_attn_inp_kv_impl(ctx0, ubatch, hparams, cparams, mctx_cur);
+    if (dense_suffix_mask) {
+        GGML_ASSERT(mctx_cur && !cparams.training);
+        GGML_ASSERT(mctx_cur->has_dense_suffix(n_prefix, ubatch.n_tokens));
+        GGML_ASSERT(dense_suffix_mask->type == GGML_TYPE_F32 &&
+                    dense_suffix_mask->ne[0] == int64_t(n_prefix) + ubatch.n_tokens &&
+                    dense_suffix_mask->ne[1] == ubatch.n_tokens &&
+                    dense_suffix_mask->ne[2] == 1 && dense_suffix_mask->ne[3] == 1);
+        if (cparams.flash_attn) {
+            dense_suffix_mask = ggml_cast(ctx0, dense_suffix_mask, GGML_TYPE_F16);
+        }
+    }
+
+    auto inp = build_attn_inp_kv_impl(ctx0, ubatch, hparams, cparams, mctx_cur, dense_suffix_mask);
 
     return (llm_graph_input_attn_kv *) res->add_input(std::move(inp));
 }
@@ -3524,8 +3544,14 @@ ggml_tensor * llm_graph_context::build_attn(
             ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
         }
 
-        k = mctx_cur->get_k(ctx0, il);
-        v = mctx_cur->get_v(ctx0, il);
+        if (inp->dense_suffix_mask) {
+            const auto n_slots = static_cast<uint32_t>(inp->dense_suffix_mask->ne[0]);
+            k = mctx_cur->get_k_dense(ctx0, il, n_slots);
+            v = mctx_cur->get_v_dense(ctx0, il, n_slots);
+        } else {
+            k = mctx_cur->get_k(ctx0, il);
+            v = mctx_cur->get_v(ctx0, il);
+        }
 
         if (inp->trace_prefix_kv) {
             auto * prefix_k = ggml_view_tensor(ctx0, k);
@@ -3537,7 +3563,7 @@ ggml_tensor * llm_graph_context::build_attn(
         }
     }
 
-    const auto & kq_mask = inp->self_attn_mask.raw;
+    auto * kq_mask = inp->dense_suffix_mask ? inp->dense_suffix_mask : inp->self_attn_mask.raw;
     const auto & kv_rows = inp->self_attn_mask.rows;
 
     ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask, kv_rows, sinks, v_mla, 0, kq_scale, il);

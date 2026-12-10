@@ -925,8 +925,31 @@ struct llama_model_gemma : public llama_model_base {
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
 
+    struct pi05_action {
+        // In layer order. attn_norm/ffn_norm and their biases store the
+        // adaptive modulation projections, with columns [scale, shift, gate].
+        const llama_layer * layers = nullptr;
+        size_t n_layers = 0;
+        ggml_tensor * final_norm = nullptr;
+        ggml_tensor * final_norm_b = nullptr;
+        ggml_tensor * out_proj = nullptr;
+        ggml_tensor * out_proj_b = nullptr;
+        uint32_t n_prefix_slots = 0;
+
+        // Graph-local F32 tensors assigned by build_action_graph.
+        // Fill the three inputs after graph allocation; mask uses additive logits.
+        ggml_tensor * suffix_embeddings = nullptr;
+        ggml_tensor * adarms_cond = nullptr;
+        ggml_tensor * suffix_attn_mask = nullptr;
+        ggml_tensor * action_output = nullptr;
+    };
+
+    // Use the prefix cache's memory context for the current suffix ubatch.
+    // After allocating the graph, set positions/KV indices through res->set_inputs.
+    ggml_cgraph * build_action_graph(const llm_graph_params & params, pi05_action & action) const;
+
     struct graph : public llm_graph_context {
-        graph(const llm_graph_params & params);
+        graph(const llm_graph_params & params, pi05_action * action = nullptr);
     };
 
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;

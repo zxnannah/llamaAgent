@@ -3194,6 +3194,29 @@ ggml_tensor * llama_kv_cache_context::get_v(ggml_context * ctx, int32_t il) cons
     return kv->get_v(ctx, il, n_kv, sinfos[i_cur]);
 }
 
+bool llama_kv_cache_context::has_dense_suffix(uint32_t n_prefix, uint32_t n_suffix) const {
+    if (n_suffix == 0 || n_prefix > kv->get_size() || n_suffix > kv->get_size() - n_prefix ||
+            i_cur >= sinfos.size()) {
+        return false;
+    }
+    const auto & slots = sinfos[i_cur];
+    return slots.n_stream() == 1 && slots.s0 == slots.s1 && slots.size() == n_suffix &&
+           slots.head() == n_prefix && slots.is_contiguous();
+}
+
+ggml_tensor * llama_kv_cache_context::get_k_dense(ggml_context * ctx, int32_t il, uint32_t n_slots) const {
+    // get_k and get_v offset only by stream, independently of the suffix write indices.
+    auto stream = llama_kv_cache::slot_info{};
+    stream.s0 = stream.s1 = sinfos[i_cur].s0;
+    return kv->get_k(ctx, il, n_slots, stream);
+}
+
+ggml_tensor * llama_kv_cache_context::get_v_dense(ggml_context * ctx, int32_t il, uint32_t n_slots) const {
+    auto stream = llama_kv_cache::slot_info{};
+    stream.s0 = stream.s1 = sinfos[i_cur].s0;
+    return kv->get_v(ctx, il, n_slots, stream);
+}
+
 ggml_tensor * llama_kv_cache_context::get_v_head_major(ggml_context * ctx, int32_t il) const {
     return kv->get_v(ctx, il, n_kv, sinfos[i_cur], /* head_major = */ true);
 }

@@ -412,6 +412,7 @@ public:
 
     llm_attn_mask self_attn_mask;
     bool trace_prefix_kv = false;
+    ggml_tensor * dense_suffix_mask = nullptr;
 
     // note: assumes v_rot^2 == I
     std::vector<ggml_tensor *> self_k_rot;
@@ -1371,7 +1372,8 @@ struct llm_graph_context {
                   float   kq_scale,
                     int   il) const;
 
-    llm_graph_input_attn_kv * build_attn_inp_kv() const;
+    llm_graph_input_attn_kv * build_attn_inp_kv(
+            ggml_tensor * dense_suffix_mask = nullptr, uint32_t n_prefix = 0) const;
 
     ggml_tensor * build_attn(
             llm_graph_input_attn_kv * inp,

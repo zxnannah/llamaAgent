@@ -437,6 +437,11 @@ public:
     ggml_tensor * get_k(ggml_context * ctx, int32_t il) const;
     ggml_tensor * get_v(ggml_context * ctx, int32_t il) const;
 
+    // Single-stream suffix writes and dense reads starting at physical slot zero.
+    bool has_dense_suffix(uint32_t n_prefix, uint32_t n_suffix) const;
+    ggml_tensor * get_k_dense(ggml_context * ctx, int32_t il, uint32_t n_slots) const;
+    ggml_tensor * get_v_dense(ggml_context * ctx, int32_t il, uint32_t n_slots) const;
+
     // Alias of V in logical [head_dim, heads, slots, streams] order.
     // Uses the same physical slot order and lifetime as get_k().
     ggml_tensor * get_v_head_major(ggml_context * ctx, int32_t il) const;
