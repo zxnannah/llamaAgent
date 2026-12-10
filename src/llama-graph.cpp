@@ -179,7 +179,7 @@ void llm_graph_input_embd::set_input(const llama_ubatch * ubatch) {
         std::vector<float> data(n_tokens);
         for (int64_t i = 0; i < n_tokens; ++i) {
             const bool is_embd = !ubatch->token || (ubatch->is_mixed() && ubatch->type[i]);
-            data[i] = is_embd ? 1.0f : scale_tok;
+            data[i] = is_embd ? scale_embd : scale_tok;
         }
         ggml_backend_tensor_set(scale_rows, data.data(), 0, ggml_nbytes(scale_rows));
     }
@@ -2769,7 +2769,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 }
 
 // input embeddings with optional lora
-ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float tok_scale) const {
+ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float tok_scale, float embd_scale) const {
     const int64_t n_embd_inp = hparams.n_embd_inp();
     const int64_t n_embd     = hparams.n_embd;
 
@@ -2915,9 +2915,10 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
         cur = ggml_scale(ctx0, cur, hparams.f_embedding_scale);
     }
 
-    // scale the token rows only, applied after the select so that the graph is the same for any batch contents
+    // Apply row scales after the select so the graph is the same for any batch contents.
     inp->scale_tok = tok_scale*(scale_tok_only ? hparams.f_embedding_scale : 1.0f);
-    if (inp->scale_tok != 1.0f) {
+    inp->scale_embd = embd_scale;
+    if (inp->scale_tok != 1.0f || inp->scale_embd != 1.0f) {
         inp->scale_rows = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1, ubatch.n_tokens);
         cb(inp->scale_rows, "inp_scale_rows", -1);
         ggml_set_input(inp->scale_rows);
@@ -3524,6 +3525,15 @@ ggml_tensor * llm_graph_context::build_attn(
 
         k = mctx_cur->get_k(ctx0, il);
         v = mctx_cur->get_v(ctx0, il);
+
+        if (inp->trace_prefix_kv) {
+            auto * prefix_k = ggml_view_tensor(ctx0, k);
+            auto * prefix_v = ggml_view_tensor(ctx0, mctx_cur->get_v_head_major(ctx0, il));
+            cb(prefix_k, "prefix_k_cache", il);
+            cb(prefix_v, "prefix_v_cache", il);
+            ggml_build_forward_expand(gf, prefix_k);
+            ggml_build_forward_expand(gf, prefix_v);
+        }
     }
 
     const auto & kq_mask = inp->self_attn_mask.raw;
