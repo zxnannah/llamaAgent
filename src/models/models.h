@@ -935,6 +935,35 @@ struct llama_model_gemma : public llama_model_base {
         ggml_tensor * valid; // F32 0/1 prefix vector for action suffix attention.
     };
 
+    struct pi05_adarms_weights {
+        ggml_tensor * weight; // [width, 3 * width], ordered scale, shift, gate.
+        ggml_tensor * bias;   // [3 * width], same order.
+    };
+
+    struct pi05_action_layer {
+        pi05_adarms_weights attn_norm;
+        ggml_tensor * q;
+        ggml_tensor * k;
+        ggml_tensor * v;
+        ggml_tensor * out;
+        pi05_adarms_weights ffn_norm;
+        ggml_tensor * ffn_gate;
+        ggml_tensor * ffn_up;
+        ggml_tensor * ffn_down;
+    };
+
+    // One observation and one denoising step. The caller supplies action tokens
+    // [expert_width, horizon], time conditioning [expert_width], and expert
+    // weights in GGML mul_mat order [input, output]. Supply weights at the
+    // reference compute precision, with optional adapters already folded in.
+    // Returns normalized suffix hidden states in F32 storage, rounded to
+    // embed_type. The caller owns graph expansion and prefix cache lifetime.
+    ggml_tensor * build_pi05_action(
+            ggml_context * ctx, const pi05_prefix_result & prefix,
+            ggml_tensor * tokens, ggml_tensor * time_cond,
+            const std::vector<pi05_action_layer> & expert_layers,
+            const pi05_adarms_weights & final_norm, ggml_type embed_type) const;
+
     struct pi05_image_view {
         ggml_tensor * tokens; // Projected SigLIP output [width, patches], F32 or BF16.
         ggml_tensor * valid;  // One F32 0/1 value for the whole view.
