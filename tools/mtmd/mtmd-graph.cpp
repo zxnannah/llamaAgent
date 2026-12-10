@@ -118,7 +118,7 @@ ggml_tensor * mtmd_graph::build_vit(
 
     if (learned_pos_embd) {
         inp = ggml_add(ctx0, inp, learned_pos_embd);
-        cb(inp, proj_type == PROJECTOR_TYPE_PI05_SIGLIP ? "after_posemb" : "pos_embed", -1);
+        cb(inp, projector_is_pi05_siglip(proj_type) ? "after_posemb" : "pos_embed", -1);
     }
 
     // flatten batch; unflatten again in attention
@@ -329,7 +329,7 @@ ggml_tensor * mtmd_graph::build_vit(
     // post-layernorm
     if (model.post_ln_w && !opts.skip_post_ln) {
         inpL = build_norm(inpL, model.post_ln_w, model.post_ln_b, norm_t, eps, -1);
-        if (proj_type == PROJECTOR_TYPE_PI05_SIGLIP) {
+        if (projector_is_pi05_siglip(proj_type)) {
             cb(inpL, "after_encoder_norm", -1);
         }
     }
@@ -346,7 +346,7 @@ ggml_tensor * mtmd_graph::build_inp() {
     ggml_tensor * inp_raw = build_inp_raw();
     ggml_tensor * kernel = model.patch_embeddings_0;
     ggml_tensor * inp;
-    if (proj_type == PROJECTOR_TYPE_PI05_SIGLIP) {
+    if (projector_is_pi05_siglip(proj_type)) {
         // ggml_conv_2d lowers an F32 kernel through F16 im2col. Keep the stem in F32.
         ggml_tensor * patches = ggml_im2col(ctx0, kernel, inp_raw, patch_size, patch_size,
                                            0, 0, 1, 1, true, GGML_TYPE_F32);
@@ -768,6 +768,7 @@ std::unique_ptr<mtmd_graph> mtmd_get_graph_builder(mtmd_subcontext * ctx, const 
     std::unique_ptr<mtmd_graph> builder;
 
     switch (ctx->model.proj_type) {
+        case PROJECTOR_TYPE_PI05_IDENTITY:
         case PROJECTOR_TYPE_PI05_SIGLIP:
         case PROJECTOR_TYPE_GEMMA3:
         case PROJECTOR_TYPE_IDEFICS3:

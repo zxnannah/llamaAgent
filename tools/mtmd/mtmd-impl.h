@@ -170,7 +170,8 @@
 #define TN_TOK_EMBD_SEP    "v.tok_embd_sep"
 #define TN_MM_INP_NORM     "mm.input_norm.weight"
 #define TN_MM_INP_NORM_B   "mm.input_norm.bias"
-#define TN_MM_INP_PROJ     "mm.input_projection.weight" // gemma3
+#define TN_MM_INP_PROJ     "mm.input_projection.weight"
+#define TN_MM_INP_PROJ_B   "mm.input_projection.bias" // pi05 SigLIP head
 #define TN_MM_SOFT_EMB_N   "mm.soft_emb_norm.weight"    // gemma3
 #define TN_MM_PROJECTOR    "mm.model.fc.%s"             // idefics3, deepseekocr
 #define TN_MM_PATCH_MERGER "mm.patch_merger.%s"         // mistral small 3.1, glm4v
@@ -638,8 +639,13 @@ enum projector_type {
     PROJECTOR_TYPE_CHATTERBOX_SPKENC,
     PROJECTOR_TYPE_INKLING2V,
     PROJECTOR_TYPE_PI05_SIGLIP, // encoder-only graph selected through existing metadata
+    PROJECTOR_TYPE_PI05_IDENTITY, // SigLIP with the learned per-patch head
     PROJECTOR_TYPE_UNKNOWN,
 };
+
+inline bool projector_is_pi05_siglip(projector_type type) {
+    return type == PROJECTOR_TYPE_PI05_SIGLIP || type == PROJECTOR_TYPE_PI05_IDENTITY;
+}
 
 static std::map<projector_type, std::string> PROJECTOR_TYPE_NAMES = {
     { PROJECTOR_TYPE_MLP,               "mlp" },
@@ -742,6 +748,7 @@ static std::map<projector_type, std::string> PROJECTOR_TYPE_NAMES = {
     { PROJECTOR_TYPE_CHATTERBOX_SPKENC, "chatterbox_spkenc"},
     { PROJECTOR_TYPE_INKLING2V,         "inkling2v"},
     { PROJECTOR_TYPE_PI05_SIGLIP,       "pi05_siglip"},
+    { PROJECTOR_TYPE_PI05_IDENTITY,     "pi05_identity"},
 };
 
 static projector_type projector_type_from_string(const std::string & str) {

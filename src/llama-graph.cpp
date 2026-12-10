@@ -2916,6 +2916,7 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
     }
 
     // Apply row scales after the select so the graph is the same for any batch contents.
+    // Gemma prefix prefill passes embd_scale=1: only text IDs receive the token scale.
     inp->scale_tok = tok_scale*(scale_tok_only ? hparams.f_embedding_scale : 1.0f);
     inp->scale_embd = embd_scale;
     if (inp->scale_tok != 1.0f || inp->scale_embd != 1.0f) {

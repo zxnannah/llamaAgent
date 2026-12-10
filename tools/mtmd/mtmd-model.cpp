@@ -616,6 +616,7 @@ struct mtmd_model_loader {
                         const int warmup_side = (int) std::sqrt((double) std::min(256, hparams.dsv4_max_n_token));
                         hparams.set_warmup_n_tokens(warmup_side * warmup_side);
                     } break;
+                case PROJECTOR_TYPE_PI05_IDENTITY:
                 case PROJECTOR_TYPE_PI05_SIGLIP:
                     {
                         if (!is_vision || hparams.image_size < 14 ||
@@ -2302,6 +2303,7 @@ struct mtmd_model_loader {
                     model.mm_patch_merger_w = get_tensor(mtmd_format(TN_MM_PATCH_MERGER, "weight"));
                     model.mm_patch_merger_b = get_tensor(mtmd_format(TN_MM_PATCH_MERGER, "bias"));
                 } break;
+            case PROJECTOR_TYPE_PI05_IDENTITY:
             case PROJECTOR_TYPE_PI05_SIGLIP:
                 {
                     const int64_t side = hparams.image_size / hparams.patch_size;
@@ -2319,6 +2321,16 @@ struct mtmd_model_loader {
                         !model.patch_bias || !model.post_ln_w || !model.post_ln_b ||
                         model.class_embedding || model.pre_ln_w || model.pre_ln_b) {
                         throw std::runtime_error("pi05_siglip requires the F32 patch stem and final encoder LayerNorm");
+                    }
+                    if (model.proj_type == PROJECTOR_TYPE_PI05_IDENTITY) {
+                        model.mm_input_proj_w = get_tensor(TN_MM_INP_PROJ);
+                        model.mm_input_proj_b = get_tensor(TN_MM_INP_PROJ_B);
+                        const auto * w = model.mm_input_proj_w;
+                        const auto * b = model.mm_input_proj_b;
+                        if (!ggml_is_matrix(w) || w->ne[0] != hparams.n_embd || w->ne[1] <= 0 ||
+                            !ggml_is_vector(b) || b->ne[0] != w->ne[1] || b->type != GGML_TYPE_F32) {
+                            throw std::runtime_error("pi05_identity requires a [vision_width, text_width] head and an F32 [text_width] bias");
+                        }
                     }
                 } break;
             case PROJECTOR_TYPE_GEMMA3:
@@ -4823,6 +4835,7 @@ int mtmd_model::n_output_tokens(const mtmd_image_f32 * img) const {
     projector_type proj = proj_type;
 
     switch (proj) {
+        case PROJECTOR_TYPE_PI05_IDENTITY:
         case PROJECTOR_TYPE_PI05_SIGLIP:
         case PROJECTOR_TYPE_MLP:
         case PROJECTOR_TYPE_MLP_NORM:
@@ -5227,6 +5240,8 @@ size_t mtmd_model::cbx_read_tensor(const char * name, float * out, size_t n_max)
 
 int mtmd_model::n_mmproj_embd() const {
     switch (proj_type) {
+        case PROJECTOR_TYPE_PI05_IDENTITY:
+            return mm_input_proj_w->ne[1];
         case PROJECTOR_TYPE_PI05_SIGLIP:
             return hparams.n_embd;
         case PROJECTOR_TYPE_LDP:

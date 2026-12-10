@@ -610,7 +610,7 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
     const mtmd_image_f32_batch & imgs = *params->imgs;
     int n_batch_cur = imgs.entries.size();
 
-    if (model.proj_type == PROJECTOR_TYPE_PI05_SIGLIP) {
+    if (projector_is_pi05_siglip(model.proj_type)) {
         const int patch_size = model.hparams.patch_size;
         const int grid_side = model.hparams.image_size / patch_size;
         if (imgs.is_audio || imgs.entries.empty() ||
@@ -1859,6 +1859,7 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                 }
                 set_input_f32("inp_temb", temb);
             } break;
+        case PROJECTOR_TYPE_PI05_IDENTITY:
         case PROJECTOR_TYPE_PI05_SIGLIP:
         case PROJECTOR_TYPE_GEMMA3:
         case PROJECTOR_TYPE_GEMMA3NV:
