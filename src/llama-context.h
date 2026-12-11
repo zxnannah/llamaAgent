@@ -158,7 +158,10 @@ struct llama_context {
                 const llama_ubatch & ubatch,
                     llm_graph_type   gtype,
             llama_memory_context_i * mctx,
-                       ggml_status & ret);
+                       ggml_status & ret,
+      const llm_graph_gemma_denoise * gemma_denoise = nullptr,
+                  const ggml_tensor * gemma_prefix_mask = nullptr,
+     std::vector<llm_graph_gemma_kv> * gemma_prefix_kv = nullptr);
 
     int encode(const llama_batch_ext & batch_inp);
     int decode(const llama_batch_ext & batch_inp);

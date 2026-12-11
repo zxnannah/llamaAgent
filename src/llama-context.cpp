@@ -1824,7 +1824,17 @@ bool llama_context::set_adapter_cvec(
     return res;
 }
 
-llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
+llm_graph_result * llama_context::process_ubatch(
+        const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret,
+        const llm_graph_gemma_denoise * gemma_denoise, const ggml_tensor * gemma_prefix_mask,
+        std::vector<llm_graph_gemma_kv> * gemma_prefix_kv) {
+    if ((gemma_denoise || gemma_prefix_mask || gemma_prefix_kv) &&
+            (model.arch != LLM_ARCH_GEMMA || mctx || (gemma_denoise && gemma_prefix_mask) ||
+             bool(gemma_prefix_mask) != bool(gemma_prefix_kv))) {
+        LLAMA_LOG_ERROR("%s: invalid Gemma staged graph inputs\n", __func__);
+        ret = GGML_STATUS_FAILED;
+        return nullptr;
+    }
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
@@ -1836,7 +1846,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     // the new graph parameters
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
-    const auto gparams = graph_params(res, ubatch, mctx, gtype);
+    auto gparams = graph_params(res, ubatch, mctx, gtype);
+    gparams.gemma_denoise = gemma_denoise;
+    gparams.gemma_prefix_mask = gemma_prefix_mask;
+    gparams.gemma_prefix_kv = gemma_prefix_kv;
 
     if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams)) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);

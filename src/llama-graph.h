@@ -856,6 +856,7 @@ using llm_graph_cb = std::function<void(const llama_ubatch & ubatch, ggml_tensor
 class llm_graph_result;
 
 struct llm_graph_gemma_kv;
+struct llm_graph_gemma_denoise;
 
 struct llm_graph_params {
     const llama_model * model = nullptr;
@@ -906,11 +907,12 @@ struct llm_graph_params {
     // π0.5 prefill uses one rectangular, sequence-major ubatch and explicit K/V outputs.
     const ggml_tensor * gemma_prefix_mask = nullptr; // borrowed host F32 [keys, queries, 1, batch]
     std::vector<llm_graph_gemma_kv> * gemma_prefix_kv = nullptr;
+    const llm_graph_gemma_denoise * gemma_denoise = nullptr;
 
     // return true if the "other" params would result in a graph with the same topology as with the current params
     //   having the same topology allows us to reuse the graph in some cases
     bool allow_reuse(const llm_graph_params & other) const {
-        if (gemma_prefix_mask || other.gemma_prefix_mask) {
+        if (gemma_prefix_mask || other.gemma_prefix_mask || gemma_denoise || other.gemma_denoise) {
             return false;
         }
         // first check the ubatch
@@ -1106,6 +1108,21 @@ struct llm_graph_qkv {
 struct llm_graph_gemma_kv {
     ggml_tensor * k;
     ggml_tensor * v;
+};
+
+// Borrowed inputs for one denoise graph. Weights and prefix K/V have independent
+// backend storage. Embeddings, condition and prefix mask are contiguous host tensors.
+struct llm_graph_gemma_denoise {
+    const std::vector<llama_layer> & layers;
+    const std::vector<llm_graph_gemma_kv> & prefix_kv;
+    const ggml_tensor * prefix_mask; // F32 [prefix, prefix, 1, batch]
+    const ggml_tensor * suffix;      // F32 [expert_width, horizon, batch]
+    const ggml_tensor * cond;        // F32 [expert_width, batch]
+    ggml_tensor * final_norm;
+    ggml_tensor * final_norm_b;
+    ggml_tensor * action_weight;     // [expert_width, action_dim]
+    ggml_tensor * action_bias;       // [action_dim]
+    std::vector<int32_t> * expert_token_ids = nullptr; // optional host [prefix + horizon]
 };
 
 struct llm_graph_gemma_stage {
@@ -1333,6 +1350,8 @@ struct llm_graph_context {
 
     // Build a scheduler input from the caller-owned host mask for staged prefill.
     ggml_tensor * build_inp_gemma_prefix_mask(const ggml_tensor * host_mask) const;
+    ggml_tensor * build_inp_gemma_host(const ggml_tensor * host) const;
+    ggml_tensor * build_inp_gemma_joint_mask(const llm_graph_gemma_denoise & input, ggml_tensor ** pos) const;
 
     // tok_scale: applied to token rows only
     ggml_tensor * build_inp_embd(ggml_tensor * tok_embd, float tok_scale = 1.0f) const;
