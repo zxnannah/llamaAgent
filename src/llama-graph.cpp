@@ -2794,37 +2794,76 @@ ggml_tensor * llm_graph_context::build_gemma_adarms_norm(
     if (gate) {
         *gate = slice(2);
     }
-    x = build_norm(x, nullptr, nullptr, LLM_NORM_RMS, il);
+    x = ggml_rms_norm(ctx0, x, 1e-6f);
+    cb(x, "norm", il);
     x = ggml_reshape_3d(ctx0, x, width, x->ne[1] / batch, batch);
     x = ggml_add(ctx0, ggml_mul(ctx0, x, scale), shift);
     return ggml_reshape_2d(ctx0, x, width, x->ne[1] * batch);
 }
 
+void llm_graph_context::gemma_action_checkpoint(ggml_tensor * x, const char * name, int il) const {
+    // The verifier compares the linear buffer in batch, token, feature order.
+    auto * flat = ggml_reshape_1d(ctx0, x, ggml_nelements(x));
+    cb(flat, name, il);
+    ggml_build_forward_expand(gf, flat);
+}
+
+ggml_tensor * llm_graph_context::build_gemma_time_cond(
+        ggml_tensor * timestep, int64_t batch,
+        ggml_tensor * in, ggml_tensor * in_b,
+        ggml_tensor * out, ggml_tensor * out_b) const {
+    const int64_t half = in->ne[0] / 2;
+    GGML_ASSERT(half > 0 && in->ne[0] % 2 == 0);
+    GGML_ASSERT(timestep->type == GGML_TYPE_F32 && (timestep->ne[0] == 1 || timestep->ne[0] == batch) &&
+            ggml_nelements(timestep) == timestep->ne[0]);
+
+    auto * frequency = ggml_arange(ctx0, 0.0f, float(half), 1.0f);
+    const float step = half > 1 ? -std::log(1000.0f) / float(half - 1) : 0.0f;
+    frequency = ggml_scale(ctx0, ggml_exp(ctx0, ggml_scale(ctx0, frequency, step)), 250.0f);
+    frequency = ggml_reshape_2d(ctx0, frequency, 1, half);
+    if (timestep->ne[0] == 1 && batch > 1) {
+        timestep = ggml_repeat_4d(ctx0, timestep, batch, 1, 1, 1);
+    }
+    auto * cycles = ggml_mul_mat(ctx0, frequency, ggml_reshape_2d(ctx0, timestep, 1, batch));
+    // Reduce full turns before converting to radians to limit F32 angle rounding.
+    auto * angles = ggml_scale(ctx0, ggml_sub(ctx0, cycles, ggml_floor(ctx0, cycles)), 6.283185307179586f);
+    auto * x = ggml_concat(ctx0, ggml_sin(ctx0, angles), ggml_cos(ctx0, angles), 0);
+    x = ggml_silu(ctx0, ggml_add(ctx0, build_lora_mm(in, x), ggml_cast(ctx0, in_b, GGML_TYPE_F32)));
+    x = ggml_silu(ctx0, ggml_add(ctx0, build_lora_mm(out, x), ggml_cast(ctx0, out_b, GGML_TYPE_F32)));
+    gemma_action_checkpoint(x, "after_time_mlp_cond");
+    return x;
+}
+
 namespace {
-class llm_graph_input_gemma_prefix_mask final : public llm_graph_input_i {
+class llm_graph_input_gemma_host_tensor final : public llm_graph_input_i {
 public:
-    llm_graph_input_gemma_prefix_mask(ggml_tensor * tensor, const ggml_tensor * host_mask)
-        : tensor(tensor), host_mask(host_mask) {}
+    llm_graph_input_gemma_host_tensor(ggml_tensor * tensor, const ggml_tensor * host)
+        : tensor(tensor), host(host) {}
 
     void set_input(const llama_ubatch *) override {
-        ggml_backend_tensor_set(tensor, host_mask->data, 0, ggml_nbytes(tensor));
+        ggml_backend_tensor_set(tensor, host->data, 0, ggml_nbytes(tensor));
     }
 
 private:
     ggml_tensor * tensor;
-    const ggml_tensor * host_mask;
+    const ggml_tensor * host;
 };
 } // namespace
 
+ggml_tensor * llm_graph_context::build_inp_gemma_host_tensor(const ggml_tensor * host) const {
+    GGML_ASSERT(host && host->data && ggml_is_contiguous(host));
+    auto * input = ggml_dup_tensor(ctx0, host);
+    ggml_set_input(input);
+    res->add_input(std::make_unique<llm_graph_input_gemma_host_tensor>(input, host));
+    return input;
+}
+
 ggml_tensor * llm_graph_context::build_inp_gemma_prefix_mask(const ggml_tensor * host_mask) const {
-    GGML_ASSERT(host_mask && host_mask->data && host_mask->type == GGML_TYPE_F32 && ggml_is_contiguous(host_mask));
-    GGML_ASSERT(host_mask->ne[0] == host_mask->ne[1] && host_mask->ne[2] == 1 &&
+    GGML_ASSERT(host_mask && host_mask->type == GGML_TYPE_F32 &&
+            host_mask->ne[0] == host_mask->ne[1] && host_mask->ne[2] == 1 &&
             host_mask->ne[1] * host_mask->ne[3] == n_tokens);
-    auto * mask = ggml_new_tensor_4d(ctx0, GGML_TYPE_F32,
-            host_mask->ne[0], host_mask->ne[1], 1, host_mask->ne[3]);
+    auto * mask = build_inp_gemma_host_tensor(host_mask);
     cb(mask, "after_prefix_mask", -1);
-    ggml_set_input(mask);
-    res->add_input(std::make_unique<llm_graph_input_gemma_prefix_mask>(mask, host_mask));
     return mask;
 }
 

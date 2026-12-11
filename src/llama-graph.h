@@ -857,6 +857,14 @@ class llm_graph_result;
 
 struct llm_graph_gemma_kv;
 
+struct llm_graph_gemma_denoise {
+    // Borrowed contiguous host tensors. The ubatch supplies suffix positions.
+    const ggml_tensor * noisy_actions; // F32 [action_dim, horizon, batch]
+    const ggml_tensor * timestep;      // F32 [1] or [batch]
+    const ggml_tensor * mask;          // F32 [prefix+horizon, horizon or prefix+horizon, 1, batch]
+    const std::vector<llm_graph_gemma_kv> * prefix_kv; // contiguous host K/V per layer
+};
+
 struct llm_graph_params {
     const llama_model * model = nullptr;
 
@@ -906,11 +914,12 @@ struct llm_graph_params {
     // π0.5 prefill uses one rectangular, sequence-major ubatch and explicit K/V outputs.
     const ggml_tensor * gemma_prefix_mask = nullptr; // borrowed host F32 [keys, queries, 1, batch]
     std::vector<llm_graph_gemma_kv> * gemma_prefix_kv = nullptr;
+    const llm_graph_gemma_denoise * gemma_denoise = nullptr;
 
     // return true if the "other" params would result in a graph with the same topology as with the current params
     //   having the same topology allows us to reuse the graph in some cases
     bool allow_reuse(const llm_graph_params & other) const {
-        if (gemma_prefix_mask || other.gemma_prefix_mask) {
+        if (gemma_prefix_mask || other.gemma_prefix_mask || gemma_denoise || other.gemma_denoise) {
             return false;
         }
         // first check the ubatch
@@ -1333,6 +1342,15 @@ struct llm_graph_context {
 
     // Build a scheduler input from the caller-owned host mask for staged prefill.
     ggml_tensor * build_inp_gemma_prefix_mask(const ggml_tensor * host_mask) const;
+
+    ggml_tensor * build_inp_gemma_host_tensor(const ggml_tensor * host) const;
+
+    void gemma_action_checkpoint(ggml_tensor * x, const char * name, int il = -1) const;
+
+    ggml_tensor * build_gemma_time_cond(
+            ggml_tensor * timestep, int64_t batch,
+            ggml_tensor * in, ggml_tensor * in_b,
+            ggml_tensor * out, ggml_tensor * out_b) const;
 
     // tok_scale: applied to token rows only
     ggml_tensor * build_inp_embd(ggml_tensor * tok_embd, float tok_scale = 1.0f) const;

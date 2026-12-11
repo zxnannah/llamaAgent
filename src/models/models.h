@@ -921,12 +921,31 @@ struct llama_model_minicpm3 : public llama_model_base {
 };
 
 struct llama_model_gemma : public llama_model_base {
+    struct action_expert {
+        struct linear {
+            ggml_tensor * weight = nullptr;
+            ggml_tensor * bias = nullptr;
+        };
+
+        uint32_t depth = 0;
+        uint32_t width = 0;
+        uint32_t ff_width = 0;
+        uint32_t head_count = 0;
+        uint32_t head_dim = 0;
+        uint32_t kv_head_count = 0;
+        uint32_t action_dim = 0;
+        linear in_proj, time_mlp_in, time_mlp_out, out_proj, final_norm;
+        std::vector<llama_layer> layers;
+    } action;
+
+    void load_action_expert(llama_model_loader & ml);
     llama_model_gemma(const struct llama_model_params & params) : llama_model_base(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
 
     struct graph : public llm_graph_context {
         graph(const llm_graph_params & params);
+        ggml_tensor * build_gemma_action_decoder(const action_expert & action, const llm_graph_gemma_denoise & step) const;
     };
 
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
