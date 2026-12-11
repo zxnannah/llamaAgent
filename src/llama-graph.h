@@ -1093,6 +1093,19 @@ struct llm_graph_qkv {
     ggml_tensor * v; // [n_embd_head, n_head_kv, n_tokens]
 };
 
+// π0.5 stages share prefix K/V in [head_dim, kv_heads, positions, batch] order.
+struct llm_graph_gemma_kv {
+    ggml_tensor * k;
+    ggml_tensor * v;
+};
+
+struct llm_graph_gemma_stage {
+    ggml_tensor * mask; // F32 [n_kv, n_query, 1, batch], full or suffix rows
+    ggml_tensor * cond; // F32 [expert_width, batch], null in prefill
+    const std::vector<llm_graph_gemma_kv> * prefix_kv; // denoise input
+    std::vector<llm_graph_gemma_kv> * prefill_kv;       // prefill graph outputs
+};
+
 struct llm_graph_amax_src1 {
     ggml_tensor * res;     // cur rescaled
     ggml_tensor * scale_s; // scale to undo on the matmul result, or nullptr
@@ -1311,6 +1324,26 @@ struct llm_graph_context {
 
     // tok_scale: applied to token rows only
     ggml_tensor * build_inp_embd(ggml_tensor * tok_embd, float tok_scale = 1.0f) const;
+
+    ggml_tensor * build_gemma_adarms_norm(
+            ggml_tensor * x,
+            ggml_tensor * weight,
+            ggml_tensor * bias,
+            ggml_tensor * cond,
+            ggml_tensor ** gate,
+            int il) const;
+
+    // Use stage=null for ordinary Gemma. For π0.5 prefill, pass inp=null to
+    // build mixed embeddings. For denoise, pass F32 [expert_width, horizon, batch].
+    // With cond, layer attn_norm/ffn_norm and final_norm are dense weights
+    // [width, 3*width], with matching bias tensors in *_norm_b / final_norm_b.
+    ggml_tensor * build_gemma_backbone(
+            const std::vector<llama_layer> & layers,
+            ggml_tensor * inp,
+            ggml_tensor * pos,
+            ggml_tensor * final_norm,
+            ggml_tensor * final_norm_b,
+            const llm_graph_gemma_stage * stage = nullptr) const;
 
     // the state input of an MTP graph: rows of the h_nextn device buffer of ctx_state_src (see llama_set_ctx_state_src()),
     // or uploaded from ubatch.embd_state
