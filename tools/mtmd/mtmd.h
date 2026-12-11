@@ -369,6 +369,21 @@ MTMD_API int32_t mtmd_encode_images_f32(mtmd_context * ctx, const float * images
                                         int32_t width, int32_t height, size_t n_images,
                                         float * embeddings, size_t embeddings_count);
 
+// Assemble an owned pi05 prefix without writing KV. All arrays are contiguous.
+// Images: [width, n_patches, n_images, batch]; image_valid: [n_images, batch].
+// Tokens and text_valid: [n_text, batch]. A null validity array means all valid.
+// Every sequence has the same physical length, including padding.
+struct mtmd_prefix;
+MTMD_API struct mtmd_prefix * mtmd_prefix_init(struct llama_context * ctx,
+        const float * image_embeddings, const uint8_t * image_valid,
+        size_t width, size_t n_patches, size_t n_images,
+        const llama_token * text_tokens, const uint8_t * text_valid,
+        size_t n_text, size_t batch);
+MTMD_API void mtmd_prefix_free(struct mtmd_prefix * prefix);
+// Borrowed views, valid until mtmd_prefix_free. Mask is host F32 [key, query, 1, batch].
+MTMD_API const struct llama_batch_ext * mtmd_prefix_get_batch(const struct mtmd_prefix * prefix);
+MTMD_API const struct ggml_tensor * mtmd_prefix_get_mask(const struct mtmd_prefix * prefix);
+
 // get output embeddings from the last encode pass
 // the reading size (in bytes) is equal to:
 // llama_model_n_embd_inp(model) * mtmd_input_chunk_get_n_tokens(chunk) * sizeof(float)

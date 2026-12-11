@@ -2842,6 +2842,115 @@ int32_t mtmd_encode_images_f32(mtmd_context * ctx, const float * images,
     }
 }
 
+struct mtmd_prefix {
+    llama_batch_ext_ptr batch;
+    ggml_context_ptr mask_ctx;
+    std::vector<float> mask_data;
+    ggml_tensor * mask = nullptr;
+};
+
+mtmd_prefix * mtmd_prefix_init(llama_context * ctx,
+        const float * image_embeddings, const uint8_t * image_valid,
+        size_t width, size_t n_patches, size_t n_images,
+        const llama_token * text_tokens, const uint8_t * text_valid,
+        size_t n_text, size_t batch) {
+    if (!ctx || !batch || (n_images && (!n_patches || !image_embeddings)) ||
+            (n_text && !text_tokens)) {
+        LOG_ERR("%s: invalid context, batch size, or prefix buffers\n", __func__);
+        return nullptr;
+    }
+
+    const size_t capacity = std::min<size_t>(llama_n_batch(ctx), INT32_MAX);
+    if (batch > llama_n_seq_max(ctx) || n_text > capacity ||
+            (n_images && n_patches > (capacity - n_text) / n_images)) {
+        LOG_ERR("%s: prefix dimensions exceed context capacity\n", __func__);
+        return nullptr;
+    }
+    const size_t n_image_rows = n_images * n_patches;
+    const size_t length = n_image_rows + n_text;
+    if (!length || length > capacity / batch || length > SIZE_MAX / sizeof(float) / batch / length) {
+        LOG_ERR("%s: empty prefix or prefix exceeds batch/mask capacity\n", __func__);
+        return nullptr;
+    }
+
+    const auto * model = llama_get_model(ctx);
+    if (n_image_rows && (!width || width != (size_t) llama_model_n_embd_inp(model) ||
+            width > SIZE_MAX / sizeof(float) / batch / n_image_rows)) {
+        LOG_ERR("%s: image width %zu does not match model input width %d or image size overflows\n",
+                __func__, width, llama_model_n_embd_inp(model));
+        return nullptr;
+    }
+
+    try {
+        auto prefix = std::make_unique<mtmd_prefix>();
+        prefix->batch.reset(llama_batch_ext_init(ctx));
+        prefix->mask_ctx.reset(ggml_init({ggml_tensor_overhead(), nullptr, true}));
+        if (!prefix->batch || !prefix->mask_ctx) {
+            LOG_ERR("%s: unable to allocate prefix metadata\n", __func__);
+            return nullptr;
+        }
+        prefix->mask_data.resize(batch * length * length);
+        prefix->mask = ggml_new_tensor_4d(prefix->mask_ctx.get(), GGML_TYPE_F32, length, length, 1, batch);
+        prefix->mask->data = prefix->mask_data.data();
+        ggml_set_name(prefix->mask, "after_prefix_mask");
+
+        std::vector<uint8_t> valid(length);
+        for (size_t s = 0; s < batch; ++s) {
+            llama_pos position = -1;
+            for (size_t i = 0; i < length; ++i) {
+                int32_t index;
+                if (i < n_image_rows) {
+                    const size_t camera = s * n_images + i / n_patches;
+                    valid[i] = !image_valid || image_valid[camera];
+                    llama_embd row{};
+                    row.data = image_embeddings + (s * n_image_rows + i) * width;
+                    row.n_rows = 1;
+                    row.n_embd = width;
+                    index = llama_batch_ext_add_embd(prefix->batch.get(), s, row);
+                } else {
+                    const size_t token = s * n_text + i - n_image_rows;
+                    valid[i] = !text_valid || text_valid[token];
+                    index = llama_batch_ext_add_token(prefix->batch.get(), s, text_tokens[token]);
+                }
+                if (index < 0) {
+                    LOG_ERR("%s: sequence %zu row %zu could not be added (error %d)\n", __func__, s, i, index);
+                    return nullptr;
+                }
+                position += valid[i];
+                // The staged graph has no position-indexed cache. Preserve cumsum(valid)-1.
+                // Supply enough planes for the extended batch API even for multi-axis contexts.
+                const llama_pos positions[GGML_MROPE_SECTIONS] = {position, position, position, 0};
+                if (!llama_batch_ext_set_pos(prefix->batch.get(), index, positions)) {
+                    LOG_ERR("%s: could not set position for sequence %zu row %zu\n", __func__, s, i);
+                    return nullptr;
+                }
+            }
+            for (size_t q = 0; q < length; ++q) {
+                for (size_t k = 0; k < length; ++k) {
+                    prefix->mask_data[(s * length + q) * length + k] =
+                            valid[q] && valid[k] ? 0.0f : -2.3819763e38f;
+                }
+            }
+        }
+        return prefix.release();
+    } catch (const std::exception & e) {
+        LOG_ERR("%s: %s\n", __func__, e.what());
+        return nullptr;
+    }
+}
+
+void mtmd_prefix_free(mtmd_prefix * prefix) {
+    delete prefix;
+}
+
+const llama_batch_ext * mtmd_prefix_get_batch(const mtmd_prefix * prefix) {
+    return prefix ? prefix->batch.get() : nullptr;
+}
+
+const ggml_tensor * mtmd_prefix_get_mask(const mtmd_prefix * prefix) {
+    return prefix ? prefix->mask : nullptr;
+}
+
 int32_t mtmd_encode_chunk(mtmd_context * ctx, const mtmd_input_chunk * chunk) {
     // this is the non-batching version
     std::lock_guard<std::mutex> lock(ctx->compute_mutex);

@@ -536,6 +536,10 @@
 // align x to upper multiple of n
 #define MTMD_ALIGN(x, n) ((((x) + (n) - 1) / (n)) * (n))
 
+// PaliGemma checkpoint geometry for the π0.5 SigLIP projector.
+constexpr int MTMD_PI05_IMAGE_SIZE = 224;
+constexpr int MTMD_PI05_PROJ_WIDTH = 2048;
+
 enum projector_type {
     PROJECTOR_TYPE_MLP,
     PROJECTOR_TYPE_MLP_NORM,

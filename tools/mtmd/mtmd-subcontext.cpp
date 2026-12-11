@@ -612,12 +612,10 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
 
     if (model.proj_type == PROJECTOR_TYPE_PI05) {
         const int side = model.hparams.image_size;
-        if (imgs.is_audio || imgs.entries.empty() || std::any_of(imgs.entries.begin(), imgs.entries.end(),
-                [side](const mtmd_image_f32 & img) {
-                    return img.nx() != side || img.ny() != side ||
-                           img.get_ro_buf().size() != (size_t) side * side * 3;
-                })) {
-            LOG_ERR("%s: pi05 expects full-size RGB images\n", __func__);
+        if (imgs.is_audio || imgs.entries.size() != 1 ||
+                imgs.entries.front().nx() != side || imgs.entries.front().ny() != side ||
+                imgs.entries.front().get_ro_buf().size() != (size_t) side * side * 3) {
+            LOG_ERR("%s: pi05 expects one full-size RGB camera image per graph\n", __func__);
             return false;
         }
     }

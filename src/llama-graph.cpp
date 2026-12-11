@@ -2800,6 +2800,34 @@ ggml_tensor * llm_graph_context::build_gemma_adarms_norm(
     return ggml_reshape_2d(ctx0, x, width, x->ne[1] * batch);
 }
 
+namespace {
+class llm_graph_input_gemma_prefix_mask final : public llm_graph_input_i {
+public:
+    llm_graph_input_gemma_prefix_mask(ggml_tensor * tensor, const ggml_tensor * host_mask)
+        : tensor(tensor), host_mask(host_mask) {}
+
+    void set_input(const llama_ubatch *) override {
+        ggml_backend_tensor_set(tensor, host_mask->data, 0, ggml_nbytes(tensor));
+    }
+
+private:
+    ggml_tensor * tensor;
+    const ggml_tensor * host_mask;
+};
+} // namespace
+
+ggml_tensor * llm_graph_context::build_inp_gemma_prefix_mask(const ggml_tensor * host_mask) const {
+    GGML_ASSERT(host_mask && host_mask->data && host_mask->type == GGML_TYPE_F32 && ggml_is_contiguous(host_mask));
+    GGML_ASSERT(host_mask->ne[0] == host_mask->ne[1] && host_mask->ne[2] == 1 &&
+            host_mask->ne[1] * host_mask->ne[3] == n_tokens);
+    auto * mask = ggml_new_tensor_4d(ctx0, GGML_TYPE_F32,
+            host_mask->ne[0], host_mask->ne[1], 1, host_mask->ne[3]);
+    cb(mask, "after_prefix_mask", -1);
+    ggml_set_input(mask);
+    res->add_input(std::make_unique<llm_graph_input_gemma_prefix_mask>(mask, host_mask));
+    return mask;
+}
+
 ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float tok_scale) const {
     const int64_t n_embd_inp = hparams.n_embd_inp();
     const int64_t n_embd     = hparams.n_embd;
