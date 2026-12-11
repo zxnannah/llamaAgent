@@ -855,6 +855,8 @@ using llm_graph_cb = std::function<void(const llama_ubatch & ubatch, ggml_tensor
 
 class llm_graph_result;
 
+struct llm_graph_gemma_kv;
+
 struct llm_graph_params {
     const llama_model * model = nullptr;
 
@@ -901,9 +903,16 @@ struct llm_graph_params {
 
     llm_graph_result * res;
 
+    // π0.5 prefill uses one rectangular, sequence-major ubatch and explicit K/V outputs.
+    const ggml_tensor * gemma_prefix_mask = nullptr; // borrowed host F32 [keys, queries, 1, batch]
+    std::vector<llm_graph_gemma_kv> * gemma_prefix_kv = nullptr;
+
     // return true if the "other" params would result in a graph with the same topology as with the current params
     //   having the same topology allows us to reuse the graph in some cases
     bool allow_reuse(const llm_graph_params & other) const {
+        if (gemma_prefix_mask || other.gemma_prefix_mask) {
+            return false;
+        }
         // first check the ubatch
         bool can_reuse_ubatch =
             ubatch.equal_seqs() == other.ubatch.equal_seqs() &&
@@ -1321,6 +1330,9 @@ struct llm_graph_context {
     //
     // inputs
     //
+
+    // Build a scheduler input from the caller-owned host mask for staged prefill.
+    ggml_tensor * build_inp_gemma_prefix_mask(const ggml_tensor * host_mask) const;
 
     // tok_scale: applied to token rows only
     ggml_tensor * build_inp_embd(ggml_tensor * tok_embd, float tok_scale = 1.0f) const;

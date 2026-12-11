@@ -18,6 +18,7 @@ ggml_cgraph * mtmd_graph_siglip::build() {
     if (proj_type == PROJECTOR_TYPE_PI05) {
         cur = ggml_mul_mat(ctx0, model.mm_fc_w, cur);
         cur = ggml_add(ctx0, cur, model.mm_0_b);
+        GGML_ASSERT(cur->ne[0] == MTMD_PI05_PROJ_WIDTH && cur->ne[1] == n_patches);
         cb(cur, "vision_head_projection", -1);
 
     } else if (proj_type == PROJECTOR_TYPE_GEMMA3) {

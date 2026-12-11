@@ -71,6 +71,8 @@ void llama_model_gemma3::load_arch_tensors(llama_model_loader &) {
 }
 
 std::unique_ptr<llm_graph_context> llama_model_gemma3::build_arch_graph(const llm_graph_params & params) const {
+    GGML_ASSERT(!params.gemma_prefix_mask && !params.gemma_prefix_kv &&
+            "pi05 staged prefill requires the Gemma backbone");
     if (hparams.swa_type == LLAMA_SWA_TYPE_STANDARD) {
         return std::make_unique<graph<true>>(params);
     } else {

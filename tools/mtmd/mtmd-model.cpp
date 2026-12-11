@@ -618,8 +618,8 @@ struct mtmd_model_loader {
                     } break;
                 case PROJECTOR_TYPE_PI05:
                     {
-                        if (hparams.image_size != 224 || hparams.patch_size <= 0 ||
-                            hparams.image_size % hparams.patch_size != 0 || hparams.projection_dim != 2048) {
+                        if (hparams.image_size != MTMD_PI05_IMAGE_SIZE || hparams.patch_size <= 0 ||
+                            hparams.image_size % hparams.patch_size != 0 || hparams.projection_dim != MTMD_PI05_PROJ_WIDTH) {
                             throw std::runtime_error("pi05: expected a 224x224 patch grid input and a 2048-wide projection");
                         }
                         hparams.n_merge = 1;

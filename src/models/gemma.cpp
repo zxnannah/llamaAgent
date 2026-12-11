@@ -39,6 +39,15 @@ std::unique_ptr<llm_graph_context> llama_model_gemma::build_arch_graph(const llm
 }
 
 llama_model_gemma::graph::graph(const llm_graph_params & params) : llm_graph_context(params) {
+    if (params.gemma_prefix_mask) {
+        auto * mask = build_inp_gemma_prefix_mask(params.gemma_prefix_mask);
+        llm_graph_gemma_stage stage{mask, nullptr, nullptr, params.gemma_prefix_kv};
+        auto * cur = build_gemma_backbone(model.layers, nullptr, build_inp_pos(), model.output_norm, nullptr, &stage);
+        res->t_embd = cur;
+        ggml_build_forward_expand(gf, cur);
+        return;
+    }
+
     auto * inp = build_inp_embd(model.tok_embd);
     inp = ggml_scale(ctx0, inp, sqrtf(n_embd));
     cb(inp, "inp_scaled", -1);
@@ -96,6 +105,10 @@ ggml_tensor * llm_graph_context::build_gemma_backbone(
         }
         GGML_ASSERT(mask->ne[1] == n_query);
         if (cparams.flash_attn) {
+            // Keep fully masked padding queries finite when the reference F32 sentinel is cast.
+            if (!denoise) {
+                mask = ggml_clamp(ctx0, mask, -65504.0f, 0.0f);
+            }
             mask = ggml_cast(ctx0, mask, GGML_TYPE_F16);
         } else if (!ggml_is_contiguous(mask)) {
             mask = ggml_cont(ctx0, mask);
