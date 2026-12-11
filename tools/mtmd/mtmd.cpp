@@ -1184,6 +1184,9 @@ struct mtmd_context {
                     // script.
                     image_preproc = std::make_unique<mtmd_image_preprocessor_fixed_size>(models.v.get());
                 } break;
+            case PROJECTOR_TYPE_PI05:
+                image_preproc = std::make_unique<mtmd_image_preprocessor_fixed_size>(models.v.get());
+                break;
             case PROJECTOR_TYPE_GEMMA3:
             case PROJECTOR_TYPE_GEMMA3NV:
                 {
@@ -2787,6 +2790,56 @@ static int32_t mtmd_encode_chunk_impl(mtmd_context * ctx, const mtmd_input_chunk
 
     LOG_ERR("%s: unknown chunk type %d\n", __func__, (int)chunk->type);
     return 1;
+}
+
+int32_t mtmd_encode_images_f32(mtmd_context * ctx, const float * images,
+                               int32_t width, int32_t height, size_t n_images,
+                               float * embeddings, size_t embeddings_count) {
+    if (!ctx || !ctx->ctx_v || !images || !embeddings || n_images == 0) {
+        return 1;
+    }
+
+    try {
+        std::lock_guard<std::mutex> lock(ctx->compute_mutex);
+        auto & vision = *ctx->ctx_v;
+        const auto & hparams = vision.model.hparams;
+        if (vision.model.proj_type != PROJECTOR_TYPE_PI05 ||
+            width != hparams.image_size || height != hparams.image_size) {
+            return 1;
+        }
+
+        mtmd_image_f32 image;
+        image.set_size({width, height}, false, false);
+        const size_t pixels = (size_t) width * height;
+        const size_t input_stride = 3 * pixels;
+        const size_t output_stride = (size_t) vision.model.n_mmproj_embd() * vision.model.n_output_tokens(&image);
+        if (n_images > SIZE_MAX / sizeof(float) / input_stride ||
+            n_images > embeddings_count / output_stride ||
+            n_images > SIZE_MAX / sizeof(float) / output_stride) {
+            return 1;
+        }
+
+        // mtmd stores image pixels as interleaved RGB before graph input upload.
+        std::vector<float> rgb(input_stride);
+        std::vector<float> encoded(output_stride);
+        for (size_t i = 0; i < n_images; ++i) {
+            const float * planar = images + i * input_stride;
+            for (size_t p = 0; p < pixels; ++p) {
+                rgb[3 * p]     = planar[p];
+                rgb[3 * p + 1] = planar[pixels + p];
+                rgb[3 * p + 2] = planar[2 * pixels + p];
+            }
+            image.cpy_buf(rgb);
+            if (!vision.encode_image(ctx->n_threads, &image, encoded) || encoded.size() != output_stride) {
+                return 1;
+            }
+            std::copy(encoded.begin(), encoded.end(), embeddings + i * output_stride);
+        }
+        return 0;
+    } catch (const std::exception & e) {
+        LOG_ERR("%s: %s\n", __func__, e.what());
+        return 1;
+    }
 }
 
 int32_t mtmd_encode_chunk(mtmd_context * ctx, const mtmd_input_chunk * chunk) {

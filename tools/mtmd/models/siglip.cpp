@@ -15,7 +15,12 @@ ggml_cgraph * mtmd_graph_siglip::build() {
                             learned_pos_embd,
                             nullptr);
 
-    if (proj_type == PROJECTOR_TYPE_GEMMA3) {
+    if (proj_type == PROJECTOR_TYPE_PI05) {
+        cur = ggml_mul_mat(ctx0, model.mm_fc_w, cur);
+        cur = ggml_add(ctx0, cur, model.mm_0_b);
+        cb(cur, "vision_head_projection", -1);
+
+    } else if (proj_type == PROJECTOR_TYPE_GEMMA3) {
         const int batch_size = 1;
         GGML_ASSERT(n_patches_x == n_patches_y);
         const int patches_per_image = n_patches_x;

@@ -616,6 +616,17 @@ struct mtmd_model_loader {
                         const int warmup_side = (int) std::sqrt((double) std::min(256, hparams.dsv4_max_n_token));
                         hparams.set_warmup_n_tokens(warmup_side * warmup_side);
                     } break;
+                case PROJECTOR_TYPE_PI05:
+                    {
+                        if (hparams.image_size != 224 || hparams.patch_size <= 0 ||
+                            hparams.image_size % hparams.patch_size != 0 || hparams.projection_dim != 2048) {
+                            throw std::runtime_error("pi05: expected a 224x224 patch grid input and a 2048-wide projection");
+                        }
+                        hparams.n_merge = 1;
+                        hparams.ffn_op = FFN_GELU;
+                        log_ffn_op = "gelu";
+                        hparams.image_resize_algo = RESIZE_ALGO_BILINEAR;
+                    } break;
                 case PROJECTOR_TYPE_GEMMA3:
                     {
                         // default value (used by all model sizes in gemma 3 family)
@@ -2288,6 +2299,23 @@ struct mtmd_model_loader {
                     model.mm_post_norm_b = get_tensor(mtmd_format(TN_MM_POST_NORM, "bias"), false);
                     model.mm_patch_merger_w = get_tensor(mtmd_format(TN_MM_PATCH_MERGER, "weight"));
                     model.mm_patch_merger_b = get_tensor(mtmd_format(TN_MM_PATCH_MERGER, "bias"));
+                } break;
+            case PROJECTOR_TYPE_PI05:
+                {
+                    model.mm_fc_w = get_tensor(mtmd_format(TN_MM_PROJECTOR, "weight"));
+                    model.mm_0_b  = get_tensor(mtmd_format(TN_MM_PROJECTOR, "bias"));
+                    const int side = hparams.image_size / hparams.patch_size;
+                    if (!ggml_is_matrix(model.mm_fc_w) || !ggml_is_vector(model.mm_0_b) ||
+                        model.mm_fc_w->ne[0] != hparams.n_embd ||
+                        model.mm_fc_w->ne[1] != hparams.projection_dim ||
+                        model.mm_0_b->ne[0] != hparams.projection_dim ||
+                        !model.position_embeddings || !ggml_is_matrix(model.position_embeddings) ||
+                        model.position_embeddings->ne[0] != hparams.n_embd ||
+                        model.position_embeddings->ne[1] != side * side ||
+                        !model.patch_bias || !model.post_ln_w || !model.post_ln_b ||
+                        model.class_embedding || model.pre_ln_w || model.pre_ln_b) {
+                        throw std::runtime_error("pi05: invalid SigLIP position, normalization or projector tensors");
+                    }
                 } break;
             case PROJECTOR_TYPE_GEMMA3:
                 {
@@ -4871,6 +4899,8 @@ int mtmd_model::n_output_tokens(const mtmd_image_f32 * img) const {
                 int y_patch = img->ny() / (params.patch_size * params.n_merge);
                 n_patches = x_patch * y_patch;
             } break;
+        case PROJECTOR_TYPE_PI05:
+            break; // One output token per patch.
         case PROJECTOR_TYPE_GEMMA3:
         case PROJECTOR_TYPE_GEMMA4V:
         case PROJECTOR_TYPE_GEMMA4UV:
@@ -5248,6 +5278,7 @@ int mtmd_model::n_mmproj_embd() const {
         case PROJECTOR_TYPE_GEMMA4A:
         case PROJECTOR_TYPE_GEMMA4UA:
             return mm_input_proj_w->ne[1];
+        case PROJECTOR_TYPE_PI05:
         case PROJECTOR_TYPE_IDEFICS3:
         case PROJECTOR_TYPE_MUSE_SPARK_AUDIO:
             return mm_fc_w->ne[1];
