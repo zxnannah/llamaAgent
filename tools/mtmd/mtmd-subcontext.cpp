@@ -610,6 +610,18 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
     const mtmd_image_f32_batch & imgs = *params->imgs;
     int n_batch_cur = imgs.entries.size();
 
+    if (model.proj_type == PROJECTOR_TYPE_PI05) {
+        const int side = model.hparams.image_size;
+        if (imgs.is_audio || imgs.entries.empty() || std::any_of(imgs.entries.begin(), imgs.entries.end(),
+                [side](const mtmd_image_f32 & img) {
+                    return img.nx() != side || img.ny() != side ||
+                           img.get_ro_buf().size() != (size_t) side * side * 3;
+                })) {
+            LOG_ERR("%s: pi05 expects full-size RGB images\n", __func__);
+            return false;
+        }
+    }
+
     // [QWEN_VIDEO] for video models, the batch dimension is used as temporal dimension for merged frames
     if (!support_batch && n_batch_cur > model.n_temporal_merge()) {
         LOG_ERR("%s: batch size %d exceeds maximum supported batch/temporal-merge size %d\n", __func__, n_batch_cur, model.n_temporal_merge());
@@ -1846,6 +1858,7 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                 }
                 set_input_f32("inp_temb", temb);
             } break;
+        case PROJECTOR_TYPE_PI05:
         case PROJECTOR_TYPE_GEMMA3:
         case PROJECTOR_TYPE_GEMMA3NV:
         case PROJECTOR_TYPE_IDEFICS3:

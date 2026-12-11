@@ -361,6 +361,14 @@ DEPRECATED(MTMD_API int32_t mtmd_encode(mtmd_context * ctx, const mtmd_image_tok
 MTMD_API int32_t mtmd_encode_chunk(mtmd_context * ctx,
                                    const mtmd_input_chunk * chunk);
 
+// Encode already preprocessed RGB F32 images for the pi05 projector.
+// Input is contiguous [width, height, 3, n_images] in ggml order (planar RGB).
+// Output is caller-owned [2048, n_patches, n_images] in ggml order.
+// Returns 0 on success, 1 on error. Discard output on error.
+MTMD_API int32_t mtmd_encode_images_f32(mtmd_context * ctx, const float * images,
+                                        int32_t width, int32_t height, size_t n_images,
+                                        float * embeddings, size_t embeddings_count);
+
 // get output embeddings from the last encode pass
 // the reading size (in bytes) is equal to:
 // llama_model_n_embd_inp(model) * mtmd_input_chunk_get_n_tokens(chunk) * sizeof(float)
