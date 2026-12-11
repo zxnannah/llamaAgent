@@ -2769,6 +2769,37 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 }
 
 // input embeddings with optional lora
+ggml_tensor * llm_graph_context::build_gemma_adarms_norm(
+        ggml_tensor * x,
+        ggml_tensor * weight,
+        ggml_tensor * bias,
+        ggml_tensor * cond,
+        ggml_tensor ** gate,
+        int il) const {
+    const int64_t width = x->ne[0];
+    const int64_t batch = cond->ne[1];
+    GGML_ASSERT(x->ne[1] % batch == 0);
+    GGML_ASSERT(weight && weight->ne[0] == width && weight->ne[1] == 3 * width);
+    GGML_ASSERT(bias && bias->ne[0] == 3 * width && bias->ne[1] == 1);
+
+    auto * mod = build_lora_mm(weight, cond);
+    mod = ggml_add(ctx0, mod, ggml_cast(ctx0, bias, GGML_TYPE_F32));
+    auto slice = [&](int part) {
+        auto * view = ggml_view_2d(ctx0, mod, width, batch, mod->nb[1], part * width * mod->nb[0]);
+        return ggml_reshape_3d(ctx0, ggml_cont(ctx0, view), width, 1, batch);
+    };
+
+    auto * scale = ggml_scale_bias(ctx0, slice(0), 1.0f, 1.0f);
+    auto * shift = slice(1);
+    if (gate) {
+        *gate = slice(2);
+    }
+    x = build_norm(x, nullptr, nullptr, LLM_NORM_RMS, il);
+    x = ggml_reshape_3d(ctx0, x, width, x->ne[1] / batch, batch);
+    x = ggml_add(ctx0, ggml_mul(ctx0, x, scale), shift);
+    return ggml_reshape_2d(ctx0, x, width, x->ne[1] * batch);
+}
+
 ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float tok_scale) const {
     const int64_t n_embd_inp = hparams.n_embd_inp();
     const int64_t n_embd     = hparams.n_embd;
