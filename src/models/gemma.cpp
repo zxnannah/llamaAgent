@@ -1,4 +1,5 @@
 #include "models.h"
+#include "llama-kv-cache.h"
 
 void llama_model_gemma::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
@@ -39,11 +40,39 @@ std::unique_ptr<llm_graph_context> llama_model_gemma::build_arch_graph(const llm
 }
 
 llama_model_gemma::graph::graph(const llm_graph_params & params) : llm_graph_context(params) {
+    if (params.gemma_denoise) {
+        const auto & denoise = *params.gemma_denoise;
+        auto * suffix = build_inp_gemma_host(denoise.suffix);
+        auto * cond = build_inp_gemma_host(denoise.cond);
+        ggml_tensor * pos = nullptr;
+        auto * mask = build_inp_gemma_joint_mask(denoise, &pos);
+        llm_graph_gemma_stage stage{mask, cond, &denoise.prefix_kv, nullptr};
+        auto * cur = build_gemma_backbone(denoise.layers, suffix, pos,
+                denoise.final_norm, denoise.final_norm_b, &stage);
+
+        const auto width = cur->ne[0];
+        const auto horizon = cur->ne[1];
+        const auto batch = cur->ne[2];
+        GGML_ASSERT(denoise.action_weight && denoise.action_bias &&
+                denoise.action_weight->ne[0] == width &&
+                denoise.action_bias->ne[0] == denoise.action_weight->ne[1]);
+        cur = ggml_reshape_2d(ctx0, ggml_cont(ctx0, ggml_cast(ctx0, cur, GGML_TYPE_F32)), width, horizon * batch);
+        cur = build_lora_mm(denoise.action_weight, cur);
+        cur = ggml_add(ctx0, cur, denoise.action_bias);
+        cur = ggml_reshape_3d(ctx0, cur, denoise.action_weight->ne[1], horizon, batch);
+        cb(cur, "after_action_out_proj", -1);
+        ggml_set_output(cur);
+        res->t_embd = cur;
+        ggml_build_forward_expand(gf, cur);
+        return;
+    }
+
     if (params.gemma_prefix_mask) {
         auto * mask = build_inp_gemma_prefix_mask(params.gemma_prefix_mask);
         llm_graph_gemma_stage stage{mask, nullptr, nullptr, params.gemma_prefix_kv};
         auto * cur = build_gemma_backbone(model.layers, nullptr, build_inp_pos(), model.output_norm, nullptr, &stage);
         res->t_embd = cur;
+        ggml_set_output(cur);
         ggml_build_forward_expand(gf, cur);
         return;
     }
@@ -160,12 +189,11 @@ ggml_tensor * llm_graph_context::build_gemma_backbone(
             if (denoise) {
                 const auto & prefix = (*stage->prefix_kv)[il];
                 const int64_t n_prefix = mask->ne[0] - n_query;
-                for (const auto * cached : {prefix.k, prefix.v}) {
-                    GGML_ASSERT(cached && cached->ne[0] == head_dim && cached->ne[1] == n_head_kv &&
-                            cached->ne[2] == n_prefix && cached->ne[3] == batch);
-                }
+                GGML_ASSERT(llama_gemma_prefix_kv_matches(prefix, head_dim, n_head_kv, n_prefix, batch));
                 k = ggml_concat(ctx0, ggml_cast(ctx0, prefix.k, k->type), k, 2);
                 v = ggml_concat(ctx0, ggml_cast(ctx0, prefix.v, v->type), v, 2);
+                cb(k, "after_expert_k_concat", il);
+                cb(v, "after_expert_v_concat", il);
             } else {
                 (*stage->prefill_kv)[il] = {k, v};
             }

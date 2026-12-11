@@ -13,6 +13,19 @@ struct llama_hparams;
 struct llama_model;
 struct llama_context;
 
+// Staged Gemma uses an immutable prefix snapshot across scheduler resets.
+inline bool llama_gemma_prefix_kv_matches(
+        const llm_graph_gemma_kv & prefix, int64_t head_dim, int64_t heads,
+        int64_t tokens, int64_t batch) {
+    for (const auto * tensor : {prefix.k, prefix.v}) {
+        if (!tensor || tensor->ne[0] != head_dim || tensor->ne[1] != heads ||
+                tensor->ne[2] != tokens || tensor->ne[3] != batch) {
+            return false;
+        }
+    }
+    return true;
+}
+
 //
 // llama_kv_cache
 //

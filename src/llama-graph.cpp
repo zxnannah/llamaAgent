@@ -2801,18 +2801,36 @@ ggml_tensor * llm_graph_context::build_gemma_adarms_norm(
 }
 
 namespace {
-class llm_graph_input_gemma_prefix_mask final : public llm_graph_input_i {
+class llm_graph_input_gemma_host final : public llm_graph_input_i {
 public:
-    llm_graph_input_gemma_prefix_mask(ggml_tensor * tensor, const ggml_tensor * host_mask)
-        : tensor(tensor), host_mask(host_mask) {}
+    llm_graph_input_gemma_host(ggml_tensor * tensor, const void * data)
+        : tensor(tensor), data(data) {}
 
     void set_input(const llama_ubatch *) override {
-        ggml_backend_tensor_set(tensor, host_mask->data, 0, ggml_nbytes(tensor));
+        ggml_backend_tensor_set(tensor, data, 0, ggml_nbytes(tensor));
     }
 
 private:
     ggml_tensor * tensor;
-    const ggml_tensor * host_mask;
+    const void * data;
+};
+
+class llm_graph_input_gemma_joint final : public llm_graph_input_i {
+public:
+    llm_graph_input_gemma_joint(ggml_tensor * mask, ggml_tensor * pos)
+        : mask(mask), pos(pos) {}
+
+    void set_input(const llama_ubatch *) override {
+        ggml_backend_tensor_set(mask, values.data(), 0, ggml_nbytes(mask));
+        ggml_backend_tensor_set(pos, positions.data(), 0, ggml_nbytes(pos));
+    }
+
+    std::vector<float> values;
+    std::vector<int32_t> positions;
+
+private:
+    ggml_tensor * mask;
+    ggml_tensor * pos;
 };
 } // namespace
 
@@ -2820,11 +2838,65 @@ ggml_tensor * llm_graph_context::build_inp_gemma_prefix_mask(const ggml_tensor *
     GGML_ASSERT(host_mask && host_mask->data && host_mask->type == GGML_TYPE_F32 && ggml_is_contiguous(host_mask));
     GGML_ASSERT(host_mask->ne[0] == host_mask->ne[1] && host_mask->ne[2] == 1 &&
             host_mask->ne[1] * host_mask->ne[3] == n_tokens);
-    auto * mask = ggml_new_tensor_4d(ctx0, GGML_TYPE_F32,
-            host_mask->ne[0], host_mask->ne[1], 1, host_mask->ne[3]);
+    auto * mask = build_inp_gemma_host(host_mask);
     cb(mask, "after_prefix_mask", -1);
+    return mask;
+}
+
+ggml_tensor * llm_graph_context::build_inp_gemma_host(const ggml_tensor * host) const {
+    GGML_ASSERT(host && host->data && host->type == GGML_TYPE_F32 && ggml_is_contiguous(host));
+    auto * tensor = ggml_dup_tensor(ctx0, host);
+    ggml_set_input(tensor);
+    res->add_input(std::make_unique<llm_graph_input_gemma_host>(tensor, host->data));
+    return tensor;
+}
+
+ggml_tensor * llm_graph_context::build_inp_gemma_joint_mask(
+        const llm_graph_gemma_denoise & input, ggml_tensor ** pos) const {
+    const auto * prefix = input.prefix_mask;
+    GGML_ASSERT(prefix && prefix->data && prefix->type == GGML_TYPE_F32 && ggml_is_contiguous(prefix));
+    const int64_t n_prefix = prefix->ne[0];
+    const int64_t batch = prefix->ne[3];
+    const int64_t horizon = input.suffix->ne[1];
+    GGML_ASSERT(n_prefix > 0 && prefix->ne[1] == n_prefix && prefix->ne[2] == 1);
+    GGML_ASSERT(horizon > 0 && input.suffix->ne[2] == batch && horizon * batch == n_tokens);
+
+    const int64_t total = n_prefix + horizon;
+    auto * mask = ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, total, total, 1, batch);
+    *pos = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
     ggml_set_input(mask);
-    res->add_input(std::make_unique<llm_graph_input_gemma_prefix_mask>(mask, host_mask));
+    ggml_set_input(*pos);
+
+    auto host = std::make_unique<llm_graph_input_gemma_joint>(mask, *pos);
+    constexpr float blocked = -2.3819763e38f;
+    host->values.resize(ggml_nbytes(mask) / sizeof(float), blocked);
+    host->positions.resize(n_tokens);
+    std::vector<int32_t> expert_ids(total, 1);
+    std::fill_n(expert_ids.begin(), n_prefix, 0);
+
+    const auto * prefix_data = static_cast<const float *>(prefix->data);
+    for (int64_t b = 0; b < batch; ++b) {
+        const auto * prefix_plane = prefix_data + b * n_prefix * n_prefix;
+        auto * joint_plane = host->values.data() + b * total * total;
+        int32_t prefix_valid = 0;
+        for (int64_t q = 0; q < n_prefix; ++q) {
+            std::copy_n(prefix_plane + q * n_prefix, n_prefix, joint_plane + q * total);
+            prefix_valid += prefix_plane[q * n_prefix + q] == 0.0f;
+        }
+        for (int64_t q = n_prefix; q < total; ++q) {
+            host->positions[b * horizon + q - n_prefix] = prefix_valid + q - n_prefix;
+            for (int64_t k = 0; k < total; ++k) {
+                if (expert_ids[k] == 1 || prefix_plane[k * n_prefix + k] == 0.0f) {
+                    joint_plane[q * total + k] = 0.0f;
+                }
+            }
+        }
+    }
+    if (input.expert_token_ids) {
+        *input.expert_token_ids = std::move(expert_ids);
+    }
+    cb(mask, "after_joint_attention_mask", -1);
+    res->add_input(std::move(host));
     return mask;
 }
 
