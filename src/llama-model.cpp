@@ -2681,6 +2681,64 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
         tn, ne, flags);
 }
 
+void llama_model_gemma::load_action_expert(llama_model_loader & ml) {
+    if (!ml.get_key("gemma.action.depth", action.depth, false)) {
+        return;
+    }
+    ml.get_key("gemma.action.width", action.width, true);
+    ml.get_key("gemma.action.ff_width", action.ff_width, true);
+    ml.get_key("gemma.action.head_count", action.head_count, true);
+    ml.get_key("gemma.action.head_dim", action.head_dim, true);
+    ml.get_key("gemma.action.kv_head_count", action.kv_head_count, true);
+    ml.get_key("gemma.action.action_dim", action.action_dim, true);
+
+    if (!action.depth || !action.width || action.width % 2 || !action.ff_width || !action.action_dim ||
+            !action.kv_head_count || !action.head_count || action.head_count % action.kv_head_count) {
+        throw std::runtime_error("invalid Gemma action expert dimensions");
+    }
+    if (action.head_dim != hparams.n_embd_head_k() || action.head_dim != hparams.n_embd_head_v() ||
+            action.kv_head_count != hparams.n_head_kv()) {
+        throw std::runtime_error("Gemma action expert head dimensions are incompatible with prefix K/V");
+    }
+
+    const int64_t width = action.width;
+    const int64_t ff_width = action.ff_width;
+    const int64_t q_width = int64_t(action.head_dim) * action.head_count;
+    const int64_t kv_width = int64_t(action.head_dim) * action.kv_head_count;
+    const auto tensor = [&](const std::string & stem, const char * suffix, int layer,
+                            const std::initializer_list<int64_t> & shape) {
+        auto name = tn(layer < 0 ? LLM_TENSOR_OUTPUT : LLM_TENSOR_ATTN_Q, suffix, layer);
+        name.name_override = "action." + stem + "." + suffix;
+        return create_tensor(ml, name, shape, 0);
+    };
+    const auto linear = [&](const char * stem, int64_t in, int64_t out) {
+        return action_expert::linear{tensor(stem, "weight", -1, {in, out}), tensor(stem, "bias", -1, {out})};
+    };
+
+    action.in_proj      = linear("in_proj", action.action_dim, width);
+    action.time_mlp_in  = linear("time_mlp_in", width, width);
+    action.time_mlp_out = linear("time_mlp_out", width, width);
+    action.out_proj     = linear("out_proj", width, action.action_dim);
+    action.final_norm   = linear("output_norm", width, 3 * width);
+
+    action.layers.resize(action.depth);
+    for (int i = 0; i < int(action.layers.size()); ++i) {
+        auto & layer = action.layers[i];
+        const auto block = "blk." + std::to_string(i) + ".";
+        layer.attn_norm   = tensor(block + "attn_norm", "weight", i, {width, 3 * width});
+        layer.attn_norm_b = tensor(block + "attn_norm", "bias",   i, {3 * width});
+        layer.wq          = tensor(block + "attn_q",    "weight", i, {width, q_width});
+        layer.wk          = tensor(block + "attn_k",    "weight", i, {width, kv_width});
+        layer.wv          = tensor(block + "attn_v",    "weight", i, {width, kv_width});
+        layer.wo          = tensor(block + "attn_out",  "weight", i, {q_width, width});
+        layer.ffn_norm    = tensor(block + "ffn_norm",  "weight", i, {width, 3 * width});
+        layer.ffn_norm_b  = tensor(block + "ffn_norm",  "bias",   i, {3 * width});
+        layer.ffn_gate    = tensor(block + "ffn_gate",  "weight", i, {width, ff_width});
+        layer.ffn_up      = tensor(block + "ffn_up",    "weight", i, {width, ff_width});
+        layer.ffn_down    = tensor(block + "ffn_down",  "weight", i, {ff_width, width});
+    }
+}
+
 std::string llama_model::arch_name() const {
     return llm_arch_name(arch);
 }

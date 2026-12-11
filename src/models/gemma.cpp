@@ -10,7 +10,7 @@ void llama_model_gemma::load_arch_hparams(llama_model_loader & ml) {
    }
 }
 
-void llama_model_gemma::load_arch_tensors(llama_model_loader &) {
+void llama_model_gemma::load_arch_tensors(llama_model_loader & ml) {
     LLAMA_LOAD_LOCALS;
 
     tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
@@ -32,6 +32,8 @@ void llama_model_gemma::load_arch_tensors(llama_model_loader &) {
         layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd,   n_ff}, 0);
         layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), {  n_ff, n_embd}, 0);
     }
+
+    load_action_expert(ml);
 }
 
 std::unique_ptr<llm_graph_context> llama_model_gemma::build_arch_graph(const llm_graph_params & params) const {
@@ -39,6 +41,13 @@ std::unique_ptr<llm_graph_context> llama_model_gemma::build_arch_graph(const llm
 }
 
 llama_model_gemma::graph::graph(const llm_graph_params & params) : llm_graph_context(params) {
+    if (params.gemma_denoise) {
+        const auto & action = static_cast<const llama_model_gemma &>(model).action;
+        auto * cur = build_gemma_action_decoder(action, *params.gemma_denoise);
+        res->t_embd = cur;
+        ggml_build_forward_expand(gf, cur);
+        return;
+    }
     if (params.gemma_prefix_mask) {
         auto * mask = build_inp_gemma_prefix_mask(params.gemma_prefix_mask);
         llm_graph_gemma_stage stage{mask, nullptr, nullptr, params.gemma_prefix_kv};
@@ -61,6 +70,43 @@ llama_model_gemma::graph::graph(const llm_graph_params & params) : llm_graph_con
     res->t_logits = cur;
 }
 
+ggml_tensor * llama_model_gemma::graph::build_gemma_action_decoder(
+        const action_expert & action, const llm_graph_gemma_denoise & step) const {
+    if (action.layers.empty() || !step.prefix_kv || step.prefix_kv->size() < action.layers.size() ||
+            action.layers.size() > size_t(n_layer)) {
+        throw std::runtime_error("Gemma denoise requires action weights and language prefix K/V for every action layer");
+    }
+
+    auto * noisy = build_inp_gemma_host_tensor(step.noisy_actions);
+    auto * time = build_inp_gemma_host_tensor(step.timestep);
+    auto * mask = build_inp_gemma_host_tensor(step.mask);
+    const int64_t batch = noisy->ne[2];
+    const int64_t horizon = noisy->ne[1];
+    GGML_ASSERT(noisy->type == GGML_TYPE_F32 && noisy->ne[0] == action.action_dim && noisy->ne[3] == 1 &&
+            horizon * batch == n_tokens && mask->ne[3] == batch);
+
+    const auto project = [&](const action_expert::linear & linear, ggml_tensor * x) {
+        return ggml_add(ctx0, build_lora_mm(linear.weight, x), ggml_cast(ctx0, linear.bias, GGML_TYPE_F32));
+    };
+    auto * inp = project(action.in_proj, noisy);
+    gemma_action_checkpoint(inp, "after_action_in_proj");
+
+    auto * cond = build_gemma_time_cond(time, batch,
+            action.time_mlp_in.weight, action.time_mlp_in.bias, action.time_mlp_out.weight, action.time_mlp_out.bias);
+    std::vector<llm_graph_gemma_kv> prefix_kv;
+    prefix_kv.reserve(action.layers.size());
+    for (size_t il = 0; il < action.layers.size(); ++il) {
+        const auto & layer = (*step.prefix_kv)[il];
+        prefix_kv.push_back({build_inp_gemma_host_tensor(layer.k), build_inp_gemma_host_tensor(layer.v)});
+    }
+    llm_graph_gemma_stage stage{mask, cond, &prefix_kv, nullptr};
+    auto * cur = build_gemma_backbone(action.layers, inp, build_inp_pos(),
+            action.final_norm.weight, action.final_norm.bias, &stage);
+    cur = project(action.out_proj, cur);
+    gemma_action_checkpoint(cur, "after_action_out_proj");
+    return cur;
+}
+
 ggml_tensor * llm_graph_context::build_gemma_backbone(
         const std::vector<llama_layer> & layers,
         ggml_tensor * inp,
@@ -74,7 +120,8 @@ ggml_tensor * llm_graph_context::build_gemma_backbone(
     int64_t batch = 1;
     int64_t n_query = n_tokens;
     ggml_tensor * mask = nullptr;
-    GGML_ASSERT(layers.size() >= size_t(n_layer));
+    const int layer_count = denoise ? int(layers.size()) : n_layer;
+    GGML_ASSERT(layer_count > 0 && layers.size() >= size_t(layer_count));
 
     if (stage) {
         mask = stage->mask;
@@ -89,7 +136,7 @@ ggml_tensor * llm_graph_context::build_gemma_backbone(
             GGML_ASSERT(stage->cond->type == GGML_TYPE_F32 &&
                     stage->cond->ne[0] == inp->ne[0] && stage->cond->ne[1] == batch &&
                     stage->cond->ne[2] == 1 && stage->cond->ne[3] == 1);
-            GGML_ASSERT(stage->prefix_kv && stage->prefix_kv->size() == size_t(n_layer) && !stage->prefill_kv);
+            GGML_ASSERT(stage->prefix_kv && stage->prefix_kv->size() >= size_t(layer_count) && !stage->prefill_kv);
             const int64_t n_prefix = mask->ne[0] - n_query;
             GGML_ASSERT(n_prefix > 0);
             if (mask->ne[1] == mask->ne[0]) {
@@ -135,13 +182,17 @@ ggml_tensor * llm_graph_context::build_gemma_backbone(
         return ggml_add(ctx0, x, update);
     };
 
-    for (int il = 0; il < n_layer; ++il) {
+    for (int il = 0; il < layer_count; ++il) {
         const auto & layer = layers[il];
         ggml_tensor * gate = nullptr;
         auto * cur = norm(inp, layer.attn_norm, layer.attn_norm_b, il, &gate);
         cb(cur, denoise ? "after_pre_attn_adarms_norm" : "attn_norm", il);
 
-        auto [q, k, v] = build_qkv(layer, cur, head_dim, n_head, n_head_kv, il);
+        if (denoise) {
+            gemma_action_checkpoint(cur, "after_adarms_modulation_attn", il);
+        }
+        const int64_t query_heads = denoise ? layer.wq->ne[1] / head_dim : n_head;
+        auto [q, k, v] = build_qkv(layer, cur, head_dim, query_heads, n_head_kv, il);
         q = build_rope(q, pos, il);
         k = build_rope(k, pos, il);
         cb(q, "Qcur", il);
@@ -183,10 +234,17 @@ ggml_tensor * llm_graph_context::build_gemma_backbone(
             inp = ggml_get_rows(ctx0, inp, out_ids);
         }
         auto * sa_out = residual(inp, cur, gate);
-        cb(sa_out, denoise ? "after_gated_residual" : "sa_out", il);
+        if (denoise) {
+            gemma_action_checkpoint(sa_out, "after_gated_residual_attn", il);
+        } else {
+            cb(sa_out, "sa_out", il);
+        }
 
         cur = norm(sa_out, layer.ffn_norm, layer.ffn_norm_b, il, &gate);
         cb(cur, "ffn_norm", il);
+        if (denoise) {
+            gemma_action_checkpoint(cur, "after_adarms_modulation_ffn", il);
+        }
         cur = build_ffn(cur,
                 layer.ffn_up,   nullptr, nullptr,
                 layer.ffn_gate, nullptr, nullptr,
@@ -196,7 +254,7 @@ ggml_tensor * llm_graph_context::build_gemma_backbone(
         cb(cur, "ffn_out", il);
         cur = residual(sa_out, cur, gate);
         if (denoise) {
-            cb(cur, "after_gated_residual", il);
+            gemma_action_checkpoint(cur, "after_gated_residual_ffn", il);
         }
         inp = stage ? cur : build_cvec(cur, il);
         cb(inp, "l_out", il);
@@ -206,6 +264,10 @@ ggml_tensor * llm_graph_context::build_gemma_backbone(
     if (stage) {
         cur = ggml_reshape_3d(ctx0, cur, width, n_query, batch);
     }
-    cb(cur, denoise ? "after_action_expert_final_norm" : "result_norm", -1);
+    if (denoise) {
+        gemma_action_checkpoint(cur, "after_action_expert_final_norm");
+    } else {
+        cb(cur, "result_norm", -1);
+    }
     return cur;
 }
